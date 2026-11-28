@@ -1,0 +1,162 @@
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from career_agent.knowledge import Profile, profile_row, records
+from career_agent.materials import PreviewRequest, preview_package
+from career_agent.review import (
+    ReviewConflict,
+    application,
+    current_artifact,
+    decide,
+    now_utc,
+    policy,
+    snapshot,
+    stage,
+    transition,
+    update_policy,
+)
+from career_agent.storage import applications, database, database_url, events, transaction
+from career_agent.worker_health import operation_status
+
+
+class Decision(BaseModel):
+    version: int = Field(ge=1)
+    snapshot_id: str
+    action: Literal["approve", "hold", "reject"]
+
+
+class PolicyChange(BaseModel):
+    revision: int = Field(ge=0)
+    auto_submit: bool
+    paused: bool
+
+
+class Outcome(BaseModel):
+    version: int = Field(ge=1)
+    outcome: Literal["submitted_manually", "interview", "rejected", "offer", "withdrawn"]
+
+
+class ManualMaterials(PreviewRequest):
+    version: int = Field(ge=1)
+    artifact_id: str
+
+
+def review_router(owner, mode):
+    router = APIRouter(prefix="/api", dependencies=[owner])
+
+    @router.get("/applications")
+    def list_applications(response: Response, offset: int = 0):
+        if offset < 0:
+            raise HTTPException(422, "Invalid offset")
+        response.headers["Cache-Control"] = "no-store"
+        with database(database_url()).connect() as conn:
+            rows = conn.execute(select(applications).order_by(
+                applications.c.data["created_at"].as_string().desc(), applications.c.id,
+            ).offset(offset).limit(50)).mappings()
+            return [{"id": row.id, "job_id": row.job_id, "status": row.status, **row.data}
+                    for row in rows]
+
+    @router.get("/applications/{ident}")
+    def read_application(ident: str, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with database(database_url()).connect() as conn:
+            row = application(conn, ident)
+            if not row:
+                raise HTTPException(404, "Application not found")
+            return {
+                "id": row.id, "job_id": row.job_id, "status": row.status, **row.data,
+                "snapshot": snapshot(conn, row.data["snapshot_id"]),
+            }
+
+    @router.post("/applications/{ident}/decision")
+    def take_decision(ident: str, body: Decision):
+        if body.action == "approve" and mode != "demo":
+            raise HTTPException(409, "Approval is restricted to the controlled test portal")
+        try:
+            return decide(
+                database(database_url()), ident, body.version, body.snapshot_id, body.action,
+                now_utc(),
+            )
+        except ReviewConflict as error:
+            raise HTTPException(409, str(error)) from None
+
+    @router.post("/applications/{ident}/materials")
+    def revise_manual_materials(ident: str, body: ManualMaterials):
+        try:
+            with transaction(database(database_url())) as conn:
+                row = application(conn, ident)
+                if not row or row.data["version"] != body.version:
+                    raise ReviewConflict("The application changed")
+                if row.status not in {"manual", "held"} or (
+                    snapshot(conn, row.data["snapshot_id"])["adapter"] != "manual"
+                ):
+                    raise ReviewConflict("Only manual handoffs can be revised here")
+                artifact = current_artifact(conn, body.artifact_id)
+                if artifact.job_id != row.job_id:
+                    raise ReviewConflict("The résumé belongs to a different job")
+                profile = Profile.model_validate(profile_row(conn).data)
+                verified = conn.execute(select(records).where(
+                    records.c.profile_id == 1, records.c.state == "verified",
+                )).mappings().all()
+                now = now_utc()
+                package = preview_package(
+                    body, artifact.data, profile, artifact.posting,
+                    [fact for fact in verified if fact.kind == "answer"],
+                    {fact.id: fact.revision for fact in verified
+                     if fact.kind not in {"bullet", "answer"}},
+                    now.date(),
+                )
+                stage(conn, body.artifact_id, now, materials=package)
+                return {"id": ident, "status": "manual"}
+        except ReviewConflict as error:
+            raise HTTPException(409, str(error)) from None
+
+    @router.put("/applications/{ident}/outcome")
+    def update_outcome(ident: str, body: Outcome):
+        with transaction(database(database_url())) as conn:
+            row = application(conn, ident)
+            if not row or row.data["version"] != body.version:
+                raise HTTPException(409, "The application changed")
+            if row.status not in {"manual", "submitted"}:
+                raise HTTPException(409, "Outcome updates require manual handoff or confirmation")
+            return transition(conn, row, row.status, now_utc(), outcome=body.outcome)
+
+    @router.get("/review-policy")
+    def read_policy():
+        with database(database_url()).connect() as conn:
+            current = policy(conn)
+            return {
+                **current, "controlled": mode == "demo",
+                "auto_submit": mode == "demo" and current["auto_submit"],
+            }
+
+    @router.put("/review-policy")
+    def write_policy(body: PolicyChange):
+        try:
+            return update_policy(
+                database(database_url()), body.revision, auto_submit=body.auto_submit,
+                paused=body.paused, mode=mode,
+            )
+        except ReviewConflict as error:
+            raise HTTPException(409, str(error)) from None
+
+    @router.get("/activity")
+    def recent_activity(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with database(database_url()).connect() as conn:
+            return [
+                {"id": row.id, "kind": row.kind, **row.data}
+                for row in conn.execute(select(events).order_by(events.c.id.desc()).limit(50))
+                .mappings()
+            ]
+
+    @router.get("/operations")
+    def read_operations(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with database(database_url()).connect() as conn:
+            return operation_status(conn, now_utc())
+
+    return router

@@ -1,0 +1,26 @@
+FROM python:3.14-slim
+ARG TARGETARCH
+WORKDIR /app
+RUN case "$TARGETARCH" in \
+      amd64) arch=x86_64; digest=8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7 ;; \
+      arm64) arch=aarch64; digest=b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8 ;; \
+      *) exit 1 ;; \
+    esac && \
+    url="https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.17.0/tectonic-0.17.0-$arch-unknown-linux-musl.tar.gz" && \
+    python -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], "/tmp/tectonic.tar.gz")' "$url" && \
+    printf '%s  /tmp/tectonic.tar.gz\n' "$digest" | sha256sum -c - && \
+    tar -xzf /tmp/tectonic.tar.gz -C /usr/local/bin tectonic && \
+    rm /tmp/tectonic.tar.gz && \
+    mkdir -p /spool /opt/tex-cache /opt/tex-config && \
+    touch /spool/.initialized && chown -R 10001:10001 /spool
+ENV TECTONIC_CACHE_DIR=/opt/tex-cache HOME=/tmp XDG_CONFIG_HOME=/opt/tex-config
+COPY scripts/tex_seed.tex /app/resume.tex
+RUN tectonic --untrusted --chatter minimal --outdir /tmp /app/resume.tex && \
+    tectonic --only-cached --untrusted --chatter minimal --outdir /tmp /app/resume.tex && \
+    sed 's/\[11pt\]/[10pt]/' /app/resume.tex > /tmp/compact.tex && \
+    tectonic --untrusted --chatter minimal --outdir /tmp /tmp/compact.tex && \
+    tectonic --only-cached --untrusted --chatter minimal --outdir /tmp /tmp/compact.tex && \
+    chmod -R a+rX /opt/tex-cache /opt/tex-config
+COPY scripts/tex_compiler.py /app/tex_compiler.py
+USER 10001:10001
+CMD ["python", "-B", "/app/tex_compiler.py"]

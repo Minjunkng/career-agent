@@ -1,5 +1,9 @@
 **
 !Dockerfile
+!Dockerfile.tex
+!scripts/
+!scripts/tex_seed.tex
+!scripts/tex_compiler.py
 !requirements.lock
 !career_agent/
 !career_agent/*.py

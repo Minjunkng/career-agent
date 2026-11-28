@@ -13,17 +13,18 @@ def main():
     executable = Path(os.environ["CAREER_AGENT_TECTONIC_EXE"]).resolve(strict=True)
     cache = Path(os.environ["CAREER_AGENT_TECTONIC_CACHE"]).resolve()
     cache.mkdir(parents=True, exist_ok=True)
-    source, _ = render_resume(
-        Profile(name="Synthetic Owner", email="owner@example.invalid", location="Example City"),
-        [{"text": "Validated inventory records using SQL."}],
-    )
     with TemporaryDirectory() as temp:
-        (Path(temp) / "resume.tex").write_text(source, encoding="utf-8")
-        subprocess.run(
-            [str(executable), "--untrusted", "--chatter", "minimal", "resume.tex"],
-            cwd=temp, env={**os.environ, "TECTONIC_CACHE_DIR": str(cache)},
-            check=True, timeout=180,
-        )
+        for compact in (False, True):
+            source, _ = render_resume(
+                Profile(name="Synthetic Owner", email="owner@example.invalid"),
+                [{"text": "Validated inventory records using SQL."}], compact=compact,
+            )
+            (Path(temp) / "resume.tex").write_text(source, encoding="utf-8")
+            subprocess.run(
+                [str(executable), "--untrusted", "--chatter", "minimal", "resume.tex"],
+                cwd=temp, env={**os.environ, "TECTONIC_CACHE_DIR": str(cache)},
+                check=True, timeout=180,
+            )
 
 
 if __name__ == "__main__":

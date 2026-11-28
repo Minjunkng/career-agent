@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import ApplicationReview from "./application-review";
+import ImportReview from "./import-review";
 
 const kinds = ["experience", "education", "project", "skill", "accomplishment", "bullet", "answer"];
 type Profile = {
@@ -20,7 +22,7 @@ type JobView = { id: string; title: string; employer: string; location: string |
 type AssessmentView = { status: string; error: string | null;
   resume: { id: string; status: string; error: string | null } | null;
   assessment: null | {
-  score: number | null; eligibility: string; requirements: Array<{
+  score: number | null; eligibility: string; preference_fit?: number | null; requirements: Array<{
     quote: string; priority: string; level: string; evidence_ids: string[]; rationale: string;
   }>;
 } };
@@ -163,13 +165,17 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
         await request("imports/resume-pdf", "POST", { encoded });
       } else if (importFormat === "json") {
         const parsed = JSON.parse(content);
-        const records = (Array.isArray(parsed) ? parsed : parsed.records).map(
+        const input = (Array.isArray(parsed) ? parsed : parsed.records) as RecordView[];
+        const sourceIds = input.map((row) => row.id ?? null);
+        const records = input.map(
           ({ id, revision, state, ...fact }: RecordView) => {
             void id; void revision; void state;
-            return { ...fact, evidence_ids: [] };
+            return fact;
           },
         );
-        await request("imports/records", "POST", { records });
+        await request("imports/records", "POST", {
+          records, ...(sourceIds.some(Boolean) ? { source_ids: sourceIds } : {}),
+        });
       } else {
         await request("imports/resume-text", "POST", { text: content });
       }
@@ -205,6 +211,7 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
           setSources([]); setJobs([]); setOffset(0); setAssessment(null); setResume(null);
         }}>Sign out</button>
       </div>
+      <ApplicationReview request={request} token={token.trim()} timezone={bank.profile.timezone} />
       <form key={bank.revision} className={panel} onSubmit={saveProfile}>
         <h2 className="mb-3 text-xl font-semibold">Profile and job preferences</h2>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -259,6 +266,7 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
         </div>
         <button className={button + " mt-3"} disabled={busy}>Import drafts</button>
       </form>
+      <ImportReview request={request} onSaved={load} />
       <section className={panel} aria-labelledby="records-heading">
         <h2 id="records-heading" className="mb-3 text-xl font-semibold">Career records</h2>
         {bank.records.length === 0 && <p>Your career bank is empty.</p>}
@@ -326,6 +334,8 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
                 <p>{assessment.result.status}{assessment.result.error && " · " + assessment.result.error}</p>
                 {assessment.result.assessment && <>
                   <p>Score {assessment.result.assessment.score ?? "unavailable"} · Eligibility {assessment.result.assessment.eligibility}</p>
+                  {assessment.result.assessment.preference_fit != null &&
+                    <p>Target-role fit {assessment.result.assessment.preference_fit}%</p>}
                   <ul className="mt-2 space-y-2">
                     {assessment.result.assessment.requirements.map((requirement) =>
                       <li key={requirement.quote}>
@@ -348,6 +358,10 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
                     <pre className="max-h-80 overflow-auto whitespace-pre-wrap bg-white p-3">{resume.tex}</pre>
                     <a className="underline" href={resume.pdf} download="resume.pdf">Download PDF</a>
                   </div>}
+                  {assessment.result.resume.status === "ready" &&
+                    <MaterialPreview key={assessment.result.resume.id} load={(body) =>
+                      request("jobs/" + job.id + "/artifacts/" + assessment.result.resume!.id + "/materials",
+                        "POST", body)} />}
                 </div>}
               </div>}
             </li>)}
@@ -360,4 +374,53 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
       </>}
     </>}
   </section>;
+}
+
+type MaterialResult = {
+  cover_letter: { text: string } | null;
+  answers: { question: string; status: string; value?: string; reason?: string }[];
+};
+
+function MaterialPreview({ load }: {
+  load: (body: { cover_letter: boolean; questions: { question: string }[] }) => Promise<MaterialResult>;
+}) {
+  const [questions, setQuestions] = useState("");
+  const [letter, setLetter] = useState(false);
+  const [result, setResult] = useState<MaterialResult | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  return <form className="mt-4 space-y-2" onSubmit={async (event) => {
+    event.preventDefault();
+    setError("");
+    setResult(null);
+    setLoading(true);
+    try {
+      setResult(await load({
+        cover_letter: letter,
+        questions: questions.split("\n").map((line) => line.trim()).filter(Boolean)
+          .map((question) => ({ question })),
+      }));
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Material preview failed.");
+    } finally {
+      setLoading(false);
+    }
+  }}>
+    <h4 className="font-semibold">Cover letter and screening answers</h4>
+    <label className="block"><input type="checkbox" checked={letter}
+      onChange={(event) => setLetter(event.target.checked)} /> Include a draft cover letter</label>
+    <label className="block">Screening questions, one per line
+      <textarea rows={3} maxLength={15000} className="block w-full rounded border p-2"
+        value={questions} onChange={(event) => setQuestions(event.target.value)} />
+    </label>
+    <button className="underline" disabled={loading || (!letter && !questions.trim())}>
+      Preview materials
+    </button>
+    {error && <p role="alert">{error}</p>}
+    {result?.cover_letter && <p className="whitespace-pre-wrap">{result.cover_letter.text}</p>}
+    {result?.answers.map((answer, index) => <div key={index}>
+      <p className="font-semibold">{answer.question}</p>
+      <p>{answer.status === "held" ? answer.reason : answer.value}</p>
+    </div>)}
+  </form>;
 }

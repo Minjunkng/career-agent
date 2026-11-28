@@ -1,0 +1,81 @@
+from datetime import date
+from hashlib import sha256
+from typing import Annotated
+from unicodedata import normalize
+
+from pydantic import BaseModel, Field, StringConstraints
+
+Question = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class ScreeningQuestion(BaseModel):
+    question: Question
+    max_length: int = Field(default=1500, ge=1, le=16000)
+
+
+class PreviewRequest(BaseModel):
+    cover_letter: bool = False
+    questions: list[ScreeningQuestion] = Field(default_factory=list, max_length=30)
+
+
+def normalized_question(text):
+    return " ".join(normalize("NFKC", text).casefold().split()).rstrip("?")
+
+
+def applicable_scope(value, job):
+    if value == "global":
+        return True
+    for kind, field in (("employer", "employer"), ("role", "title")):
+        prefix, _, target = (value or "").partition(":")
+        if prefix.casefold() == kind and target.strip().casefold() == job[field].casefold():
+            return True
+    return False
+
+
+def plan_answer(question, job, bank, evidence, today):
+    key = normalized_question(question.question)
+    matches = [
+        row for row in bank
+        if normalized_question(row.data["title"]) == key
+        and applicable_scope(row.data.get("reuse_scope"), job)
+        and (not row.data.get("valid_until")
+             or date.fromisoformat(row.data["valid_until"]) >= today)
+        and len(row.data["text"]) <= question.max_length
+        and set(row.data.get("evidence_ids", [])) <= evidence.keys()
+    ]
+    if len({row.data["text"] for row in matches}) != 1:
+        return {
+            "question": question.question, "status": "held",
+            "reason": "No unique, current approved answer fits this scope and field length.",
+        }
+    row = min(matches, key=lambda entry: entry.id)
+    return {
+        "question": question.question, "status": "approved_reuse", "value": row.data["text"],
+        "answer_id": row.id, "answer_revision": row.revision,
+        "evidence_revisions": {ref: evidence[ref] for ref in row.data.get("evidence_ids", [])},
+        "valid_until": row.data.get("valid_until"),
+    }
+
+
+def preview_package(request, artifact, profile, job, bank, evidence, today):
+    letter = None
+    claims = artifact["verified_claims"]
+    if request.cover_letter:
+        selected = claims[:3]
+        opening = (
+            f"Dear {job['employer']} hiring team,\n\n"
+            f"I am applying for the {job['title']} position. The following experience "
+            "is relevant to the requirements listed in the posting:\n\n"
+        )
+        body = "\n\n".join(claim["text"] for claim in selected)
+        content = opening + body + f"\n\nThank you for your consideration.\n\n{profile.name}"
+        letter = {
+            "text": content, "status": "draft", "claim_ids": [item["id"] for item in selected],
+            "sha256": sha256(content.encode()).hexdigest(),
+        }
+    return {
+        "cover_letter": letter,
+        "answers": [plan_answer(field, job, bank, evidence, today) for field in request.questions],
+        "resume_sha256": artifact["pdf_sha256"],
+        "verified_claims": claims,
+    }

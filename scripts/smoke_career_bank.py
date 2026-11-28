@@ -67,12 +67,28 @@ def check_browser(env):
             expect(page.get_by_text("Draft saved.")).to_be_visible()
             page.get_by_role("button", name="verify", exact=True).click()
             expect(page.get_by_text("Record verified.")).to_be_visible()
+            page.get_by_label("Paste content").fill(
+                "Synthetic project report\nDiscarded sample line.",
+            )
+            page.get_by_role("button", name="Import drafts").click()
+            expect(page.get_by_text("Imported as drafts.")).to_be_visible()
+            page.get_by_role("button", name="Load import batches").click()
+            page.get_by_role("button", name="TEXT", exact=False).filter(
+                has_text="2 records",
+            ).click()
+            review = page.get_by_role("region", name="Import review")
+            expect(review.get_by_text("Synthetic project report").first).to_be_visible()
+            review.get_by_label("Decision").nth(0).select_option("verify")
+            review.get_by_label("Decision").nth(1).select_option("retire")
+            review.get_by_role("button", name="Apply selected decisions").click()
+            expect(review.get_by_text("retired", exact=False)).to_be_visible()
 
         with process(api, env):
             ready(health)
             sign_in()
             expect(page.get_by_label("Name", exact=True)).to_have_value("Synthetic Owner")
-            entry = page.get_by_role("region", name="Career records").get_by_role("listitem")
+            career_records = page.get_by_role("region", name="Career records")
+            entry = career_records.get_by_role("listitem").filter(has_text="Inventory reporting")
             expect(entry).to_contain_text("verified")
             expect(entry).to_contain_text("Validated inventory using SQL.")
         browser.close()

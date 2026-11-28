@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from alembic import command
@@ -6,8 +7,19 @@ from alembic.config import Config
 from sqlalchemy import select
 
 from career_agent.discovery import Source, update_jobs
-from career_agent.knowledge import Fact, save_fact
-from career_agent.matching import Budget, Findings, Requirement, analyze_once, assessments, evaluate
+from career_agent.knowledge import Fact, Profile, save_fact
+from career_agent.matching import (
+    Budget,
+    Findings,
+    Requirement,
+    analyze_once,
+    assessments,
+    evaluate,
+    matches_preferences,
+    preference_fit,
+    select_evidence,
+    synthetic_provider_smoke,
+)
 from career_agent.storage import database, outbox, transaction
 
 
@@ -28,6 +40,38 @@ def test_scoring_rejects_unknown_evidence_and_holds_unknown_mandatory():
         evaluate(Findings(requirements=[example("invented")]), "SQL required", [])
     with pytest.raises(ValueError, match="quotation"):
         evaluate(Findings(requirements=[example("verified")]), "Other", [{"id": "verified"}])
+    with pytest.raises(ValueError, match="résumé evidence ranking"):
+        evaluate(
+            Findings(requirements=[example("verified")], resume_evidence_order=["uncited"]),
+            "SQL required", [{"id": "verified"}, {"id": "uncited"}],
+        )
+
+
+def test_role_aliases_and_rare_late_evidence_survive_retrieval():
+    profile = Profile(target_roles=["Software Developer"])
+    posting = {"title": "Software Engineer"}
+    assert matches_preferences(profile, posting)
+    assert preference_fit(profile, posting) == 100
+    assert matches_preferences(profile, {"title": "Platform Architect"})
+    low = [SimpleNamespace(id=str(i), kind="experience", revision=1, data={
+        "title": "Analyst", "text": "Documented operations and reports.",
+    }) for i in range(32)]
+    project = SimpleNamespace(id="useful", kind="project", revision=3, data={
+        "title": "Inventory",
+        "text": "Background. " * 60 + "Built inventory queries in PostgreSQL.",
+    })
+    results = select_evidence([*low, project], "Experience writing SQL queries")
+    assert results[0]["id"] == "useful"
+    assert results[0]["revision"] == 3 and "PostgreSQL" in results[0]["text"]
+
+
+def test_paid_smoke_checks_cost_before_provider_call():
+    class Provider:
+        def assess(self, *_):
+            pytest.fail("Request should not be made")
+
+    with pytest.raises(ValueError, match="budget"):
+        synthetic_provider_smoke(Provider(), Budget("0.001", "2", "5"))
 
 
 def test_matching_worker_uses_only_verified_evidence_and_persists_usage(tmp_path, monkeypatch):

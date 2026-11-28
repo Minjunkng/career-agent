@@ -10,6 +10,8 @@
 Discovery reads the configured public provider host. It does not contact
 application endpoints. Board identifiers are validated and hosted URLs are
 used only to derive them. Redirects and oversized responses are rejected.
+The separate controlled ATS preparation path is restricted to loopback and
+does not confer preparation or submission permission on any source above.
 Recurring polls default to 60 minutes with a minimum of 15 minutes. Errors
 back off and preserve the last good inventory. The worker waits for a complete
 validated feed before marking missing jobs closed. Identity is currently

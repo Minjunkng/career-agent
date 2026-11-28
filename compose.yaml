@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:17
+    restart: unless-stopped
     environment:
       POSTGRES_USER: career_agent
       POSTGRES_DB: career_agent
@@ -12,29 +13,38 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-  api:
+  migrate:
     build: .
-    environment:
+    environment: &database_environment
       PGHOST: db
       PGUSER: career_agent
       PGDATABASE: career_agent
       PGPASSWORD: ${POSTGRES_PASSWORD:-career_agent_demo}
       DATABASE_URL: postgresql+psycopg://
-      CAREER_AGENT_MODE: ${CAREER_AGENT_MODE:-demo}
-      CAREER_AGENT_OWNER_TOKEN: ${CAREER_AGENT_OWNER_TOKEN:-}
-    command: ["sh", "-c", "python -m alembic upgrade head && exec python -m uvicorn career_agent.main:app --host 0.0.0.0"]
+    command: ["python", "-m", "alembic", "upgrade", "head"]
     depends_on:
       db:
         condition: service_healthy
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      <<: *database_environment
+      CAREER_AGENT_MODE: ${CAREER_AGENT_MODE:-demo}
+      CAREER_AGENT_OWNER_TOKEN: ${CAREER_AGENT_OWNER_TOKEN:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=2).close()"]
       interval: 5s
       timeout: 3s
       retries: 10
   web:
     build: ./web
+    restart: unless-stopped
     environment:
       API_BASE_URL: http://api:8000
       NEXT_TELEMETRY_DISABLED: "1"
@@ -46,23 +56,86 @@ services:
   worker:
     build: .
     restart: unless-stopped
-    environment:
-      PGHOST: db
-      PGUSER: career_agent
-      PGDATABASE: career_agent
-      PGPASSWORD: ${POSTGRES_PASSWORD:-career_agent_demo}
-      DATABASE_URL: postgresql+psycopg://
+    environment: &worker_environment
+      <<: *database_environment
       CAREER_AGENT_MODE: ${CAREER_AGENT_MODE:-demo}
       CAREER_AGENT_OWNER_TOKEN: ${CAREER_AGENT_OWNER_TOKEN:-}
+    command: ["python", "-m", "career_agent.worker", "--role", "discovery"]
+    depends_on:
+      api:
+        condition: service_healthy
+  analysis-worker:
+    build: .
+    restart: unless-stopped
+    environment:
+      <<: *worker_environment
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       CAREER_AGENT_MATCH_MODEL: ${CAREER_AGENT_MATCH_MODEL:-}
       CAREER_AGENT_MATCH_DAILY_LIMIT: ${CAREER_AGENT_MATCH_DAILY_LIMIT:-0}
       CAREER_AGENT_AI_MONTHLY_USD: ${CAREER_AGENT_AI_MONTHLY_USD:-}
       CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION:-}
       CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION:-}
-    command: ["python", "-m", "career_agent.worker"]
+    command: ["python", "-m", "career_agent.worker", "--role", "analysis"]
     depends_on:
       api:
         condition: service_healthy
+  review-worker:
+    build: .
+    restart: unless-stopped
+    environment:
+      <<: *worker_environment
+      CAREER_AGENT_SMTP_HOST: ${CAREER_AGENT_SMTP_HOST:-}
+      CAREER_AGENT_SMTP_PORT: ${CAREER_AGENT_SMTP_PORT:-465}
+      CAREER_AGENT_SMTP_USER: ${CAREER_AGENT_SMTP_USER:-}
+      CAREER_AGENT_SMTP_PASSWORD: ${CAREER_AGENT_SMTP_PASSWORD:-}
+      CAREER_AGENT_NOTIFICATION_TO: ${CAREER_AGENT_NOTIFICATION_TO:-}
+      CAREER_AGENT_NOTIFICATION_FROM: ${CAREER_AGENT_NOTIFICATION_FROM:-}
+    command: ["python", "-m", "career_agent.worker", "--role", "review"]
+    depends_on:
+      api:
+        condition: service_healthy
+  tex-compiler:
+    profiles: ["materials"]
+    build:
+      context: .
+      dockerfile: Dockerfile.tex
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    cpus: 1.0
+    pids_limit: 32
+    tmpfs:
+      - /tmp:size=96m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      - tex-spool:/spool
+    healthcheck:
+      test: ["CMD-SHELL", "test -w /spool && test -x /usr/local/bin/tectonic"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+  materials-worker:
+    profiles: ["materials"]
+    build: .
+    restart: unless-stopped
+    environment:
+      <<: *database_environment
+      CAREER_AGENT_MODE: ${CAREER_AGENT_MODE:-demo}
+      CAREER_AGENT_OWNER_TOKEN: ${CAREER_AGENT_OWNER_TOKEN:-}
+      CAREER_AGENT_TEX_SPOOL: /spool
+      CAREER_AGENT_RESUME_LAYOUT: ${CAREER_AGENT_RESUME_LAYOUT:-standard}
+      CAREER_AGENT_RESUME_MAX_PAGES: ${CAREER_AGENT_RESUME_MAX_PAGES:-1}
+      CAREER_AGENT_RESUME_MINIMUM_SCORE: ${CAREER_AGENT_RESUME_MINIMUM_SCORE:-80}
+    command: ["python", "-m", "career_agent.worker", "--role", "materials"]
+    volumes:
+      - tex-spool:/spool
+    depends_on:
+      api:
+        condition: service_healthy
+      tex-compiler:
+        condition: service_healthy
 volumes:
   postgres:
+  tex-spool:

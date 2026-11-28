@@ -45,6 +45,12 @@ preferences, add career facts, or import résumé text, a selectable-text PDF
 before allowing matching to use it. The bank also supports evidence-backed
 bullets, scoped answers and a private JSON export.
 
+Use **Import review** to compare original PDF or text segments with current
+drafts. Apply verify or reject decisions together, or edit a draft in the
+career records and reopen its import batch. Structured exports preserve
+evidence links when reimported as a complete batch. Imported records always
+begin as drafts. Original PDF binaries are discarded after text extraction.
+
 In live dry run, register a board slug or supported hosted board URL. The
 worker polls independently of the dashboard. Compose starts it alongside the
 API. For the native setup, run `python -m career_agent.worker` with the same
@@ -64,6 +70,10 @@ and can differ from your bill. The application waits for verified facts before
 starting paid matching. Without AI configuration it continues public discovery
 and keeps the jobs queued.
 
+With an authorized key, model and budget configured, run
+\`python -m career_agent.worker --paid-ai-smoke\` for one bounded synthetic
+request. This command may incur a charge and sends no profile information.
+
 ### Compile résumés with the native worker
 
 Install Tectonic 0.17.0 from the official release and set
@@ -73,12 +83,22 @@ environment variables set, run `python -m scripts.prewarm_tex` once with
 network access. The prewarm step contains only a synthetic résumé. Subsequent
 worker compilations use the local cache.
 
-With matching and the compiler configured, the worker generates a one-page
+With matching and the compiler configured, the worker generates a sectioned
 résumé for current assessments that pass mandatory eligibility and reach
-`CAREER_AGENT_RESUME_MINIMUM_SCORE` (default 80). Open **View compatibility**
-to preview the compiled PDF and its LaTeX source once the artifact is ready.
-The optional compiler test uses the same paths. Compose does not package
-the compiler yet.
+`CAREER_AGENT_RESUME_MINIMUM_SCORE` (default 80). The model can rank cited
+evidence; the résumé uses the owner's verified wording. Configure
+`CAREER_AGENT_RESUME_LAYOUT` as `standard` or `compact`, and
+`CAREER_AGENT_RESUME_MAX_PAGES` from 1 to 3 (default 1).
+Open **View compatibility** to preview PDF and LaTeX. The materials preview
+also creates a cover-letter draft on request and checks supplied screening
+questions against approved answers. Use `global`, `employer: Name` or
+`role: Title` for answer reuse scope.
+
+The Compose materials profile adds a dedicated renderer and a networkless
+compiler. Run `docker compose --profile materials up --build --wait` to
+exercise it on a Docker host. The image verifies the Tectonic release digest,
+warms its cache during build, and exchanges only source and PDF files over a
+private spool volume at runtime. See the audit for current verification.
 
 Keep the dashboard on loopback or an authenticated private HTTPS deployment.
 Treat JSON exports as private. PDF imports extract selectable text and do not
@@ -90,12 +110,31 @@ Run `python -m pip check`, `python -m ruff check .` and `python -m pytest -q`
 with the virtual environment's Python. In `web`, run `npm run build` followed
 by `npm run typecheck`.
 
-The public demo assessment uses synthetic data. The document studio currently
-supports read-only previews. Cover letters, form preparation, review deadlines
-and submission are pending. The application rejects `live_enabled` until a
-permitted, verified submission adapter exists.
+## Application review and tracking
 
-See [the implementation plan](IMPLEMENTATION_PLAN.md),
+The review worker creates a manual handoff when a current résumé is ready for
+a real posting. Use **Applications and activity** to open the original posting,
+review the exact PDF and LaTeX, save a new package with a cover-letter draft
+and screening answers, and record outcomes. Each version keeps the original
+artifact references and hashes. Run `python -m career_agent.worker --role review`
+as a separate native process, or use the Compose review service.
+
+The authenticated dashboard is the default notification inbox. To deliver
+notices to the owner over TLS, set `CAREER_AGENT_SMTP_HOST`,
+`CAREER_AGENT_SMTP_PORT` (default 465), `CAREER_AGENT_NOTIFICATION_FROM`,
+`CAREER_AGENT_NOTIFICATION_TO`, and an SMTP username/password pair if required.
+The recipient is an owner-configured address. It is never taken from a posting.
+
+The controlled ATS integration exercises exact form replay, PDF upload, a
+persistent 24-hour clock, hold/reject/pause, and receipt verification. The
+application keeps ambiguous attempts for reconciliation without another send.
+Automatic submission is off by default and limited to demo-mode, loopback
+fixture jobs. Live dry run offers manual handoff, and `live_enabled` remains
+guarded pending a permitted live adapter and production acceptance.
+
+See [the production completion plan](COMPLETION_PLAN_V3.md),
+[the supporting requirements](IMPLEMENTATION_PLAN.md),
 [implementation progress](docs/PROGRESS.md),
+[deployment and recovery](docs/OPERATIONS.md),
 [supported sources](docs/SOURCE_SUPPORT.md) and the
 [demo architecture decision](docs/decisions/0001-demo-runtime.md).

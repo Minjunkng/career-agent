@@ -5,6 +5,17 @@ permissions:
 jobs:
   demo:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: career_agent_test
+          POSTGRES_PASSWORD: synthetic_ci_password
+          POSTGRES_DB: career_agent_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U career_agent_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
@@ -20,15 +31,29 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: python -m pip install -r requirements.lock
+      - run: python -m pip install -r requirements-browser.lock
       - run: python -m pip check
       - run: python -m ruff check .
+      - run: python -m playwright install --with-deps chromium
       - run: python -m pytest -q
+        env:
+          CAREER_AGENT_BROWSER_TEST_CHANNEL: chromium
+      - run: python -m pytest -q tests/test_review.py
+        env:
+          CAREER_AGENT_BROWSER_TEST_CHANNEL: chromium
+          CAREER_AGENT_POSTGRES_TEST_URL: postgresql+psycopg://career_agent_test:synthetic_ci_password@127.0.0.1:5432/career_agent_test
       - run: python -m alembic upgrade head
       - run: npm --prefix web ci
       - run: npm --prefix web run build
       - run: npm --prefix web run typecheck
-      - run: docker compose up --build --wait --wait-timeout 90
+      - run: docker compose --profile materials up --build --wait --wait-timeout 90
+      - run: >
+          docker compose exec -T materials-worker python -c
+          'from career_agent.documents import configured_compiler;
+          from career_agent.knowledge import Profile;
+          configured_compiler().compile_resume(Profile(name="Synthetic Owner"),
+          [{"text": "Validated inventory records using SQL."}])'
       - run: curl --fail --retry 10 --retry-connrefused http://127.0.0.1:3000/ | grep -F 'No matching evidence in the sample profile'
         shell: bash
       - if: failure()
-        run: docker compose logs
+        run: docker compose --profile materials logs

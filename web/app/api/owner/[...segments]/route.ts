@@ -2,7 +2,8 @@ import type { NextRequest } from "next/server";
 
 async function forward(request: NextRequest, context: RouteContext<"/api/owner/[...segments]">) {
   const { segments } = await context.params;
-  if (!["profile", "experience", "imports", "sources", "jobs"].includes(segments[0]) ||
+  if (!["profile", "experience", "imports", "sources", "jobs", "applications",
+        "review-policy", "activity", "operations"].includes(segments[0]) ||
       segments.some((segment) => !/^[a-z0-9-]+$/i.test(segment))) {
     return new Response(null, { status: 404 });
   }
