@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!requirements.lock
+!career_agent/
+!career_agent/*.py
+!alembic.ini
+!migrations/
+!migrations/env.py
+!migrations/script.py.mako
+!migrations/versions/
+!migrations/versions/*.py

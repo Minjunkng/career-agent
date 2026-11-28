@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!app/
+!app/*
+!tsconfig.json
+!postcss.config.mjs

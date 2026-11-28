@@ -1,0 +1,45 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: career_agent
+      POSTGRES_DB: career_agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-career_agent_demo}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U career_agent -d career_agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  api:
+    build: .
+    environment:
+      PGHOST: db
+      PGUSER: career_agent
+      PGDATABASE: career_agent
+      PGPASSWORD: ${POSTGRES_PASSWORD:-career_agent_demo}
+      DATABASE_URL: postgresql+psycopg://
+    command: ["sh", "-c", "python -m alembic upgrade head && exec python -m uvicorn career_agent.main:app --host 0.0.0.0"]
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  web:
+    build: ./web
+    environment:
+      API_BASE_URL: http://api:8000
+      NEXT_TELEMETRY_DISABLED: "1"
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  postgres:
