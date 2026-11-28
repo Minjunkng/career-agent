@@ -3,6 +3,6 @@
 !package.json
 !package-lock.json
 !app/
-!app/*
+!app/**
 !tsconfig.json
 !postcss.config.mjs

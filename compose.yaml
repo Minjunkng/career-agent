@@ -20,6 +20,8 @@ services:
       PGDATABASE: career_agent
       PGPASSWORD: ${POSTGRES_PASSWORD:-career_agent_demo}
       DATABASE_URL: postgresql+psycopg://
+      CAREER_AGENT_MODE: ${CAREER_AGENT_MODE:-demo}
+      CAREER_AGENT_OWNER_TOKEN: ${CAREER_AGENT_OWNER_TOKEN:-}
     command: ["sh", "-c", "python -m alembic upgrade head && exec python -m uvicorn career_agent.main:app --host 0.0.0.0"]
     depends_on:
       db:
@@ -38,6 +40,27 @@ services:
       NEXT_TELEMETRY_DISABLED: "1"
     ports:
       - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+  worker:
+    build: .
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: career_agent
+      PGDATABASE: career_agent
+      PGPASSWORD: ${POSTGRES_PASSWORD:-career_agent_demo}
+      DATABASE_URL: postgresql+psycopg://
+      CAREER_AGENT_MODE: ${CAREER_AGENT_MODE:-demo}
+      CAREER_AGENT_OWNER_TOKEN: ${CAREER_AGENT_OWNER_TOKEN:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      CAREER_AGENT_MATCH_MODEL: ${CAREER_AGENT_MATCH_MODEL:-}
+      CAREER_AGENT_MATCH_DAILY_LIMIT: ${CAREER_AGENT_MATCH_DAILY_LIMIT:-0}
+      CAREER_AGENT_AI_MONTHLY_USD: ${CAREER_AGENT_AI_MONTHLY_USD:-}
+      CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION:-}
+      CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION:-}
+    command: ["python", "-m", "career_agent.worker"]
     depends_on:
       api:
         condition: service_healthy

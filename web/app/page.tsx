@@ -1,3 +1,5 @@
+import CareerBank from "./career-bank";
+
 export const dynamic = "force-dynamic";
 
 type Assessment = {
@@ -19,13 +21,21 @@ async function getAssessment(): Promise<Assessment | null> {
 }
 
 export default async function Dashboard() {
-  const assessment = await getAssessment();
+  const api = process.env.API_BASE_URL ?? "http://127.0.0.1:8000";
+  const mode = await fetch(new URL("/mode", api), {
+    cache: "no-store", signal: AbortSignal.timeout(3000),
+  }).then((response) => response.ok ? response.json() : null).catch(() => null);
+  const assessment = mode?.mode === "demo" ? await getAssessment() : null;
   return (
     <main className="mx-auto max-w-4xl px-6 pb-16">
       <header className="mb-12 flex items-center justify-between border-b border-[#c8d5cc] py-6">
         <span className="text-lg font-semibold">Career Agent</span>
-        <span className="text-sm text-[#365e4e]">Synthetic demo</span>
+        <span className="text-sm text-[#365e4e]">
+          {mode?.mode === "demo" ? "Demo mode" : mode ? "Live discovery · Dry run" : "Offline"}
+        </span>
       </header>
+      {mode?.owner_configured && <CareerBank canDiscover={mode.mode === "live_dry_run"} />}
+      {mode?.mode === "demo" && <>
       <h1 className="mb-7 font-serif text-4xl sm:text-5xl">Job assessment</h1>
       {assessment ? (
         <section aria-labelledby="job-title" className="overflow-hidden rounded-xl border border-[#c8d5cc] bg-white">
@@ -47,6 +57,8 @@ export default async function Dashboard() {
           The assessment API is unavailable. Start the API and reload this page.
         </p>
       )}
+      </>}
+      {!mode && <p role="status">The Career Agent API is unavailable.</p>}
     </main>
   );
 }

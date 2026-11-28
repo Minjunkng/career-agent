@@ -1,0 +1,70 @@
+from datetime import UTC, datetime
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import select
+
+from career_agent.discovery import Source, update_jobs
+from career_agent.knowledge import Fact, save_fact
+from career_agent.matching import Budget, Findings, Requirement, analyze_once, assessments, evaluate
+from career_agent.storage import database, outbox, transaction
+
+
+def example(evidence_id, **updates):
+    return Requirement(**{
+        "quote": "SQL required", "priority": "mandatory", "level": "direct",
+        "evidence_ids": [evidence_id], "rationale": "Verified SQL work",
+        **updates,
+    })
+
+
+def test_scoring_rejects_unknown_evidence_and_holds_unknown_mandatory():
+    assert evaluate(
+        Findings(requirements=[example("unused", level="unknown", evidence_ids=[])]),
+        "SQL required", [],
+    )["eligibility"] == "unknown"
+    with pytest.raises(ValueError, match="evidence"):
+        evaluate(Findings(requirements=[example("invented")]), "SQL required", [])
+    with pytest.raises(ValueError, match="quotation"):
+        evaluate(Findings(requirements=[example("verified")]), "Other", [{"id": "verified"}])
+
+
+def test_matching_worker_uses_only_verified_evidence_and_persists_usage(tmp_path, monkeypatch):
+    url = f"sqlite:///{(tmp_path / 'matching.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    command.upgrade(Config("alembic.ini"), "head")
+    engine = database(url)
+    fact = Fact(kind="skill", title="SQL", text="SQL inventory reports.", provenance="Work log")
+    source = Source(board="test", adapter="greenhouse", employer="Test")
+    with transaction(engine) as conn:
+        save_fact(conn, fact, "verified", 1, "verified", insert=True)
+        save_fact(conn, fact.model_copy(update={"text": "Draft"}), "draft", 1, "draft", insert=True)
+        update_jobs(conn, source, {
+            "101": {"title": "Analyst", "description": "SQL required"},
+            "102": {"title": "Engineer", "description": "SQL required"},
+        }, datetime.now(UTC))
+
+    class Provider:
+        model = "test-model"
+
+        def assess(self, description, evidence):
+            assert description == "SQL required"
+            assert [fact["id"] for fact in evidence] == ["verified"]
+            return Findings(requirements=[example("verified")]), {
+                "input_tokens": 12, "output_tokens": 8,
+            }
+
+    budget = Budget("1", "2", "5")
+    assert analyze_once(engine, Provider(), 1, budget)
+    assert not analyze_once(engine, Provider(), 1, budget)
+    with engine.connect() as conn:
+        assessment = conn.execute(select(assessments.c.data)).scalar_one()
+        assert assessment["score"] == 100
+        assert assessment["usage"] == {
+            "input_tokens": 12, "output_tokens": 8, "estimated_cost_micros": 64,
+        }
+        assert set(conn.execute(select(outbox.c.status)).scalars()) == {
+            "pending", "assessed", "quota",
+        }
+    assert not analyze_once(engine, Provider(), 2, Budget("0.001", "2", "5"))
