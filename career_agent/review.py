@@ -198,6 +198,12 @@ def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_d
     }
     if requisition:
         payload["requisition_key"] = requisition
+    if existing:
+        prior_id = existing.data["snapshot_id"]
+        prior = snapshot(conn, prior_id)
+        previous_form_id = prior_id if prior.get("form") else prior.get("previous_form_snapshot_id")
+        if previous_form_id:
+            payload["previous_form_snapshot_id"] = previous_form_id
     conn.execute(snapshots.insert().values(id=snap, application_id=ident, data={
         **payload, "hash": digest(payload),
     }))
@@ -475,8 +481,8 @@ def claim_one(engine, mode, now):
 def run_intent(engine, intent, submit, now=now_utc, *, verify):
     """Enter the irreversible boundary once, then require confirmation or reconciliation."""
     with engine.connect() as conn:
-        initial = conn.execute(select(attempts).where(attempts.c.id == intent)).mappings().one()
-        if initial.state != "claimed":
+        initial = conn.execute(select(attempts).where(attempts.c.id == intent)).mappings().first()
+        if not initial or initial.state != "claimed":
             return
         frozen = snapshot(conn, initial.snapshot_id)
         artifact = conn.execute(select(artifacts.c.data).where(
@@ -490,8 +496,8 @@ def run_intent(engine, intent, submit, now=now_utc, *, verify):
     with transaction(engine) as conn:
         attempt = conn.execute(select(attempts).where(
             attempts.c.id == intent,
-        )).mappings().one()
-        if attempt.state != "claimed":
+        )).mappings().first()
+        if not attempt or attempt.state != "claimed":
             return
         row = application(conn, attempt.application_id)
         frozen = snapshot(conn, attempt.snapshot_id)
@@ -515,8 +521,8 @@ def run_intent(engine, intent, submit, now=now_utc, *, verify):
 
 def finish_intent(engine, intent, receipt, now):
     with transaction(engine) as conn:
-        attempt = conn.execute(select(attempts).where(attempts.c.id == intent)).mappings().one()
-        if attempt.state not in {"sending", "uncertain"}:
+        attempt = conn.execute(select(attempts).where(attempts.c.id == intent)).mappings().first()
+        if not attempt or attempt.state not in {"sending", "uncertain"}:
             return
         row = application(conn, attempt.application_id)
         expected_hash = snapshot(conn, attempt.snapshot_id)["hash"]

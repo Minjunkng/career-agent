@@ -4,6 +4,256 @@
 [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) supplies supporting
 requirements. See [the audit](AUDIT.md) for release gate evidence.
 
+## Plan revision for cover letters and ChatGPT Plus
+
+- Cover-letter generation is outside release acceptance. Optional letter
+  fields stay blank by default. An employer-required letter needs owner
+  content or manual completion. Existing on-request drafts remain available.
+- The default production acceptance path now requires zero paid AI usage.
+  The current checkout discovers live jobs and queues them when external AI
+  is off. Local assessment of real jobs and automatic progression to
+  materials without external credentials are the next implementation task.
+- Optional AI assistance should prefer authorized ChatGPT plan usage for
+  eligible accounts. Default to owner-triggered requests and one in flight,
+  with local processing available when the allowance is unavailable.
+  The plan connection remains unimplemented. Separately billed API tests
+  and model-level spending caps apply only to that optional mode.
+- Real applicant-side preparation and submission, the release-candidate
+  unattended acceptance run and independent installation still have open
+  gates. See A33–A38 in the audit.
+- The sample Compose configuration resolved to disabled external AI, and
+  the focused demo and materials suite passed all six tests.
+
+## Per-task AI model routing and prices
+
+- P3.1/P3.6/P7.4. Matching, résumé evidence import, application drafting
+  and the synthetic provider smoke each accept an override with a model
+  ID and two token rates. Unspecified tasks inherit the matching model.
+  Existing matching settings remain the default. A separately configured
+  owner action can run while paid matching is disabled.
+- The configured model and rates come from the same task selection.
+  Admission prices the request with those rates. Settlement reads the
+  original rates from the reservation and keeps the prior settlement path
+  for older rows. The dashboard displays selected prices for active matching
+  and configured owner tasks.
+- The SDK contract test exercised the documented Responses structured
+  output format with synthetic transport and verified the selected model
+  and token cost. API tests exercised per-task model selection, cost-based
+  refusal before dispatch, and price changes between admission and settlement.
+  [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+- The native suite passed 110 tests. The disposable PostgreSQL run passed
+  all 86 review, career-bank and matching tests, including backup and
+  restore. Mobile Chrome verified the model and pricing display. Ruff,
+  frontend build, type checking and Compose configuration checks passed.
+- Optional follow-up for the separately billed API is model-level budgets
+  shared across tasks that use the same model. Live paid verification remains
+  open for that mode.
+
+## Shared paid AI concurrency
+
+- P3.6/P7.4/P8.3. Added `CAREER_AGENT_AI_CONCURRENCY` for one shared
+  limit on paid matching, owner import, application drafting and the
+  synthetic provider check. Admission atomically reserves a slot and
+  spend in the existing database. A busy worker leaves its job queued
+  without consuming an attempt. Owner actions return a retryable 429.
+- Requests release their own slots on completion or handled failure.
+  Abandoned slots become available after five minutes. Missing usage
+  keeps its financial reservation, and a late settlement affects only
+  its original request. The dashboard shows active shared requests.
+- The production owner proxy allows the same model call window for
+  application drafting and résumé imports. Compose passes the same
+  concurrency limit to the worker and API.
+- The native synthetic suite passed 104 tests. The PostgreSQL review and
+  career-bank suite passed all 59 tests, including backup and restore.
+  Mobile Chrome verified the shared usage display. Ruff, production frontend
+  build, type checking and Compose configuration checks passed.
+
+## Per-task paid AI limits and usage
+
+- P3.6/P7.4. Added optional shared daily call limits and per-task daily
+  calls and daily/monthly spend limits. Matching, résumé evidence import,
+  application drafting and the synthetic provider smoke reserve both scopes
+  atomically before calling the provider. Existing shared spend and pending
+  reservations remain valid. Unknown provider usage retains its reservation.
+- The owner dashboard shows paid request counts, estimated spend and
+  reservations by task. It shows configured API limits even when the owner
+  actions are the only paid features and flags disagreement with a recent
+  analysis worker. Compose supplies both services from the same settings.
+- Verified the new quota behavior in focused SQLite and disposable
+  PostgreSQL runs, including a concurrent race, UTC rollover, and an
+  owner import blocked by its own request cap before the provider call.
+  The full native suite passed 100 tests. The PostgreSQL review and
+  career-bank suite passed 54 tests, and the backup/restore case passed
+  separately with PostgreSQL client tools. The mobile dashboard smoke,
+  frontend build and typecheck, Ruff, dependency check and Compose
+  configuration validation passed.
+  See [the quota decision](decisions/0002-durable-background-work.md).
+
+## Optional AI-assisted résumé evidence selection
+
+- P1.2/P3.1. An explicit live dry-run import option sends bounded candidate
+  statements to the configured provider. The strict response contains
+  candidate indices. It cannot supply rewritten text or verification.
+  The exact local draft and its original source are saved with model and
+  schema provenance for owner review.
+- Preview stays local. Import uses the shared daily and monthly budget.
+  A per-source lease prevents a second paid request while the first runs,
+  and a profile-revision check prevents stale results from being saved.
+  Common contact patterns and recognizable instruction lines are filtered.
+- Tests exercised local preview, scope, budget exhaustion, stale workspace
+  changes, duplicate calls, invalid indices and provenance on SQLite and
+  PostgreSQL. Paid verification remains open.
+
+## Source-only clean Docker walkthrough
+
+- P9.5. Built from a separate source-only directory with Docker layer cache
+  disabled and no repository metadata, local configuration, virtual
+  environment, installed Node modules, or runtime artifacts. The walkthrough
+  used two new Compose projects with separate synthetic configurations and
+  PostgreSQL volumes.
+- In the empty onboarding project, browser sign-in, profile and preference
+  editing, structured import preview, draft verification and private JSON
+  export passed. The controlled project supplied its fixed synthetic sample.
+  The owner dashboard displayed the exact PDF and answer provenance for a
+  persisted 24-hour deadline. Dashboard approval produced one receipt.
+- Restarting the API and web in each project and the controlled browser and
+  worker preserved verified evidence and the application snapshot. The
+  synthetic portal returned the same receipt after restart.
+- Added documented walkthrough steps, a repeatable browser smoke and
+  the onboarding phase to CI. Repeat by a separate operator and formal
+  release acceptance remain open.
+
+## Imported LaTeX template acceptance
+
+- P4.3/P4.4/P4.5. The Docker run found a missing prewarm resource for
+  supported 12-point articles. Docker and native prewarm now populate and
+  verify the cache for all three supported sizes.
+- A reproducible acceptance script imports skills-first and education-first
+  templates through the owner API, uses the isolated spool compiler, and
+  checks page count, selectable content, section order and text origins.
+  Both Docker-generated samples were rendered for visual inspection.
+- An unsupported package request returns a specific validation error and
+  preserves the current PDF checksum and earlier artifact. The compiler
+  recovered after rejecting an incomplete synthetic document. Docker
+  reported network isolation, a read-only root, a non-root user and all
+  capabilities dropped. The check is wired into CI.
+- The full native suite passed 87 tests with one PostgreSQL-only backup
+  test skipped. Native prewarm, the real Docker acceptance, Ruff and the
+  CI step syntax checks passed.
+- Next local slice is an independent clean-install walkthrough through
+  onboarding, preparation and a confirmed synthetic receipt.
+
+## Matching recall and evidence validation
+
+- P3.2/P3.7. Retrieval prioritizes uncovered job terms before filling the
+  remaining context slots. The synthetic recall baseline retrieves all
+  four labeled supporting passages within its twelve-record limit across
+  synonym, long-record and repetitive-bank cases.
+- P3.3. Paid matching requires a verbatim nonblank excerpt for every cited
+  fact. Validation rejects duplicate citations and mismatched excerpts.
+  A narrow directive check excludes recognizable lines asking the model
+  to override prior instructions from quoted requirements.
+- An invalid fixture result retries without publishing an assessment or
+  résumé artifact. Broader suitability, novel injection phrasing and live
+  provider behavior remain open evaluation areas.
+- The full synthetic regression passed 87 tests with one PostgreSQL-only
+  backup test skipped. The focused matching suite passed all 21 tests.
+
+## Owner-approved mappings for controlled form fields
+
+- P5.5/P5.9. A held controlled application can map an eligible technical
+  field to a verified answer using the owner dashboard. The binding is
+  scoped to the application artifact, exact field schema, and answer
+  revision. Reuse checks evidence, scope, expiry, length and valid options.
+- Successful preparation freezes the mapped answer and its evidence
+  provenance in a new snapshot. A changed field requires a fresh mapping
+  and holds the review clock until preparation and notice succeed.
+- Direct Chrome and broker tests exercised an ambiguous field, rejected
+  a stale answer revision and a contact field, held after schema drift,
+  and recorded one synthetic receipt after remapping and a fresh window.
+- Both browser paths also passed on disposable PostgreSQL. Ruff and
+  TypeScript passed. The full native suite passed 76 tests with the
+  PostgreSQL-only backup test skipped.
+
+## Structured résumé evidence drafts
+
+- P1.2/P1.3. Text, selectable PDFs and bounded LaTeX share a structured
+  extraction path. It recognizes career sections and explicit role,
+  organization, project and education headings, keeps wrapped bullet
+  lines together, and attaches original group, page, column and lines
+  where available. Ambiguous dates remain blank with a review note.
+- The dashboard previews candidates without creating records. Imports
+  create drafts. In batch review the owner can edit fields and save a new
+  draft revision or verify the corrected record atomically. The original
+  source is preserved. The existing line-by-line extraction remains
+  available and is the default for existing API callers.
+- Synthetic coverage verified read-only previews, two-column provenance,
+  LaTeX originals, exact date ranges, ambiguous dates, and draft correction
+  and verification on SQLite and PostgreSQL. The native suite passed 76
+  tests with one PostgreSQL-only backup test skipped. Mobile Chrome,
+  production build, Ruff and TypeScript passed.
+- Next local slice is validated mapping for ambiguous controlled form fields.
+
+## Workspace retention and owner-confirmed deletion
+
+- P1.6/P8.4. The signed-in privacy panel configures optional retention for
+  original import material. The review worker prunes reviewed batches by
+  import age in bounded hourly batches. Pending imports, structured facts
+  and record revisions stay available.
+- The owner can erase the active workspace with an exact confirmation
+  phrase and a current profile revision. One transaction removes personal
+  records and derived artifacts, applications, receipts, sources, history
+  and queued work. Erasure is blocked during active submission or
+  notification. It pauses submission and preserves AI usage and sign-in.
+- Worker completion checks tolerate tasks removed by erasure. Completed
+  paid usage can still settle without recreating private records.
+- Protected APIs and mobile Chrome exercised the workflow with synthetic
+  data. Focused tests passed on SQLite and PostgreSQL. Backup copies and
+  storage media have a separate lifecycle described in the runbook.
+- A fresh Docker demo verified scheduled cleanup and the authenticated reset.
+  The native suite passed 75 tests with the PostgreSQL-only backup test
+  skipped. Three focused PostgreSQL tests, Ruff, TypeScript and the
+  production web build passed.
+- Next local slice is structured evidence extraction and reviewable drafts.
+
+## Queue fairness and PostgreSQL recovery under load
+
+- P8.3/P8.7. Added a repeatable Compose drill with real queued matching
+  tasks, older low-priority inbox notices and a due synthetic reminder.
+  The script only seeds a fresh controlled PostgreSQL demo in a reserved
+  project. It verifies degraded readiness, database recovery, the same
+  review snapshot and deadline, and one receipt while both queues remain
+  backlogged.
+- The 2,000-per-queue run returned 503 during the outage, recovered readiness
+  in 0.9 seconds after restart, and confirmed approval in 4.1 seconds.
+  The reminder had been delivered and 1,995 matching tasks and 1,949 notices
+  remained queued. Matching and review both advanced during the drill.
+- Added the drill to CI in a separate Compose project with its own ports.
+  Docker verification ran locally. The GitHub workflow still needs a run.
+- Next local slice is career-bank retention and owner-confirmed deletion.
+
+## Controlled form drift and challenge handling
+
+- P5.4/P5.8. The controlled adapter rechecks active controls after dependent
+  fields change. Only the final visible, enabled schema and validated values
+  are frozen. Changed limits and options affect the fingerprint, and the
+  browser rechecks the final staged PDF hash.
+- The direct and isolated browser paths hold on access denial, password or
+  one-time-code fields, and explicit controlled challenge markers. They stop
+  preparation before trying to handle the challenge.
+- P5.9/P6. The owner sees required field labels, approved answer and evidence
+  revisions, and added, removed, or changed fields since the previous
+  preparation. The comparison also survives an intervening challenge hold.
+- Direct Chrome and broker regressions exercised a changed field limit at
+  expiry, confirmed no send from the old snapshot, and confirmed one timed
+  receipt after fresh preparation, notification, and a new 24-hour window.
+- Full native suite passed 72 tests with the PostgreSQL-only backup case
+  skipped. Both focused browser scenarios passed on PostgreSQL. A fresh
+  Compose project with the isolated browser and compiler recorded one
+  synthetic receipt. Ruff and TypeScript passed.
+- Next local slice is a release-load drill for queue fairness and recovery
+  with synthetic jobs and disposable PostgreSQL.
+
 ## Evidence-grounded AI drafts
 
 - P3.1/P4.2. The structured matching response can select a focused résumé

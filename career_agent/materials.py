@@ -77,14 +77,18 @@ def preview_answer(question, job, bank, evidence, today, claims):
     return resolved
 
 
-def screening_subject(question):
-    inquiry = normalized_question(question)
-    if re.search(
+def sensitive_screening(question):
+    return re.search(
         r"\b(?:authori[sz]\w*|citizen\w*|visa\w*|sponsor\w*|salary|compensation|"
         r"disabilit\w*|demographic\w*|clearance|gender|religion|race|ethnicity|"
         r"criminal|conviction|consent|attest\w*|medical|health|age|veteran\w*)\b",
-        inquiry,
-    ):
+        normalized_question(question),
+    ) is not None
+
+
+def screening_subject(question):
+    inquiry = normalized_question(question)
+    if sensitive_screening(question):
         return set()
     for prefix in ("describe your experience with ", "tell us about your experience with ",
                    "what experience do you have with ", "describe a project using ",

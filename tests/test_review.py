@@ -24,11 +24,15 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 
 from career_agent.ai_budget import (
+    REQUEST_LEASE,
     Budget,
+    ProviderBusy,
+    active_requests,
     daily_usage,
     monthly_usage,
     reserve_request,
     settle_request,
+    task_usage,
 )
 from career_agent.browser import ControlledATS, PreparedForm
 from career_agent.browser_broker import IsolatedATS
@@ -39,12 +43,19 @@ from career_agent.controlled_demo import (
     seed_controlled_demo,
 )
 from career_agent.demo import FakeProvider
+from career_agent.discovery import Source, save_source, update_jobs
 from career_agent.documents import artifacts, generate_once, render_resume
 from career_agent.isolated_browser import create_broker
-from career_agent.knowledge import Fact, profile_row, save_fact
+from career_agent.knowledge import Fact, import_batches, import_segments, profile_row, save_fact
 from career_agent.main import create_app
-from career_agent.matching import activate_match_config, analyze_once
-from career_agent.preparation import prepare_controlled_once, requeue_controlled
+from career_agent.matching import (
+    Findings,
+    activate_match_config,
+    analyze_once,
+    assessments,
+    configured_budget,
+)
+from career_agent.preparation import mapping_fields, prepare_controlled_once, requeue_controlled
 from career_agent.review import (
     ReviewConflict,
     application,
@@ -64,7 +75,15 @@ from career_agent.review import (
     update_policy,
 )
 from career_agent.settings import Settings
-from career_agent.storage import applications, database, jobs, outbox, snapshots, transaction
+from career_agent.storage import (
+    applications,
+    database,
+    jobs,
+    outbox,
+    receipts,
+    snapshots,
+    transaction,
+)
 from career_agent.worker import review_once
 from career_agent.worker_health import write_heartbeat
 
@@ -72,6 +91,23 @@ NOW = datetime(2026, 11, 28, 16, tzinfo=UTC)
 FORM = {"name": "Synthetic Owner", "email": "owner@example.invalid"}
 TOKEN = "synthetic-review-owner-token-over-32-chars"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def test_mapping_choices_exclude_declarations_and_contact_fields():
+    schema = [
+        {"name": name, "label": label, "kind": kind, "required": True,
+         "max_length": 100, "options": [], "accept": ""}
+        for name, label, kind in (
+            ("tools", "Tools used", "text"),
+            ("attestation", "Describe your experience with visa sponsorship", "textarea"),
+            ("email", "Tools used", "text"),
+            ("consent", "Tools used", "checkbox"),
+        )
+    ]
+    choices = mapping_fields({
+        "form": {"unresolved": [field["name"] for field in schema], "schema": schema},
+    })
+    assert list(choices) == ["tools"]
 
 
 def test_shared_ai_budget_serializes_task_reservations(store):
@@ -102,27 +138,199 @@ def test_shared_ai_budget_serializes_task_reservations(store):
         assert reserve_request(conn, budget, "matching", NOW + timedelta(days=1), 80)
 
 
-@pytest.fixture
-def database_target(tmp_path):
-    configured = os.getenv("CAREER_AGENT_POSTGRES_TEST_URL")
-    if not configured:
-        yield f"sqlite:///{(tmp_path / 'review.db').as_posix()}"
-        return
-    base = make_url(configured)
-    if base.get_backend_name() != "postgresql" or base.database != "career_agent_test":
-        raise ValueError("Integration tests require a dedicated career_agent_test database")
-    schema = "test_" + uuid4().hex
-    url = base.update_query_dict({"options": f"-csearch_path={schema}"})
-    scoped = url.render_as_string(hide_password=False)
-    database_base = database(configured)
-    with database_base.begin() as conn:
-        conn.execute(text(f"CREATE SCHEMA {schema}"))
-    try:
-        yield scoped
-    finally:
-        database(scoped).dispose()
-        with database_base.begin() as conn:
-            conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+def test_task_caps_preserve_shared_allowance_for_owner_requests(store):
+    engine, _ = store
+    budget = Budget(
+        "0.001", "2", "5", daily_usd="0.000300", daily_calls=3,
+        task_limits='{"matching":{"daily_usd":0.000080,"monthly_usd":0.000095,"daily_calls":1}}',
+    )
+
+    def reserve(task, when=NOW, estimate=80):
+        with transaction(engine) as conn:
+            return reserve_request(conn, budget, task, when, estimate)
+
+    assert reserve("matching", estimate=81) is None
+    with ThreadPoolExecutor(2) as pool:
+        accepted, = filter(None, pool.map(reserve, ["matching", "matching"]))
+    day = NOW.date().isoformat()
+    usage = {"input_tokens": 3, "output_tokens": 2}
+    with transaction(engine) as conn:
+        assert task_usage(conn, "matching", day)["reserved_micros"] == 80
+        assert settle_request(conn, accepted, budget, usage) == 16
+        assert settle_request(conn, accepted, budget, usage) is None
+        assert task_usage(conn, "matching", day) == {
+            "estimated_micros": 16, "reserved_micros": 0, "calls": 1, **usage,
+        }
+    assert reserve("matching", estimate=1) is None
+    assert reserve("material-drafting")
+    assert reserve("resume-evidence-extraction")
+    assert reserve("synthetic-smoke", estimate=1) is None
+
+    tomorrow = NOW + timedelta(days=1)
+    assert reserve("matching", when=tomorrow) is None
+    assert reserve("matching", when=tomorrow, estimate=79)
+    assert reserve("matching", when=tomorrow.replace(month=12))
+    with engine.connect() as conn:
+        assert daily_usage(conn, day)["calls"] == 3
+        assert monthly_usage(conn, "2026-11")["reserved_micros"] == 239
+        assert task_usage(conn, "matching", "2026-11")["reserved_micros"] == 79
+
+
+def test_shared_ai_slot_recovers_after_restart_without_releasing_spend(store):
+    engine, _ = store
+    budget = Budget("1", "2", "5", concurrency=1)
+    lease_end = NOW + REQUEST_LEASE
+    with transaction(engine) as conn:
+        abandoned = reserve_request(conn, budget, "matching", NOW, 80)
+    engine.dispose()
+    restarted = database(engine.url.render_as_string(hide_password=False))
+    with transaction(restarted) as conn:
+        with pytest.raises(ProviderBusy):
+            reserve_request(conn, budget, "synthetic-smoke", lease_end - timedelta(seconds=1), 80)
+        assert daily_usage(conn, NOW.date().isoformat())["calls"] == 1
+        current = reserve_request(conn, budget, "synthetic-smoke", lease_end, 90)
+        assert monthly_usage(conn, "2026-11")["reserved_micros"] == 170
+        reported = {"input_tokens": 3, "output_tokens": 2}
+        assert settle_request(conn, abandoned, budget, reported) == 16
+        assert set(active_requests(conn, lease_end)) == {current}
+        settle_request(conn, current, budget, None)
+        assert not active_requests(conn, lease_end)
+        assert monthly_usage(conn, "2026-11")["reserved_micros"] == 90
+        assert reserve_request(conn, budget, "material-drafting", lease_end, 80)
+    restarted.dispose()
+
+
+@pytest.mark.parametrize("first", ["matching", "resume-evidence-extraction"])
+def test_owner_import_and_worker_share_provider_slot(store, monkeypatch, first):
+    engine, _ = store
+    monkeypatch.setenv("CAREER_AGENT_AI_IMPORTS_ENABLED", "1")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-key")
+    monkeypatch.setenv("CAREER_AGENT_MATCH_MODEL", "synthetic-concurrency")
+    monkeypatch.setenv("CAREER_AGENT_AI_MONTHLY_USD", "1")
+    monkeypatch.setenv("CAREER_AGENT_AI_DAILY_USD", "")
+    monkeypatch.setenv("CAREER_AGENT_AI_DAILY_CALLS", "")
+    monkeypatch.setenv("CAREER_AGENT_AI_TASK_LIMITS", "")
+    monkeypatch.setenv("CAREER_AGENT_AI_TASK_MODELS", "")
+    monkeypatch.setenv("CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION", "2")
+    monkeypatch.setenv("CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION", "5")
+    monkeypatch.setenv("CAREER_AGENT_AI_CONCURRENCY", "1")
+    budget = configured_budget()
+    with transaction(engine) as conn:
+        save_fact(conn, Fact(
+            kind="skill", title="SQL", text="Built synthetic SQL reports.", provenance="Fixture",
+        ), "shared-slot-skill", 1, "verified", insert=True)
+        update_jobs(conn, Source(adapter="greenhouse", board="fixture", employer="Example"), {
+            "slot": {"title": "Analyst", "description": "SQL required."},
+        }, datetime.now(UTC))
+
+    started, release = Event(), Event()
+    calls = []
+
+    def exchange(task):
+        calls.append(task)
+        if task == first:
+            started.set()
+            assert release.wait(10)
+        return {"input_tokens": 3, "output_tokens": 2}
+
+    class Provider:
+        model = "synthetic-concurrency"
+
+        def assess(self, *_):
+            return Findings(requirements=[]), exchange("matching")
+
+        def structured(self, *, text_format, **_):
+            return text_format(evidence_indices=[0]), exchange("resume-evidence-extraction")
+
+    monkeypatch.setattr("career_agent.matching.OpenAIProvider", lambda *_: Provider())
+    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)), headers=AUTH)
+
+    def run_match():
+        return analyze_once(engine, Provider(), 3, budget)
+
+    def run_import():
+        return client.post("/api/imports/resume-text", json={
+            "extraction": "ai", "text": "Experience\n- Wrote synthetic inventory reports.",
+        })
+
+    matching_first = first == "matching"
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(run_match if matching_first else run_import)
+        try:
+            assert started.wait(10)
+            if matching_first:
+                blocked = run_import()
+                assert blocked.status_code == 429 and "slots are busy" in blocked.json()["detail"]
+            else:
+                assert not run_match()
+                with engine.connect() as conn:
+                    task = conn.execute(select(outbox.c.data).where(
+                        outbox.c.status == "pending",
+                    )).scalar_one()
+                    assert not task.get("tries")
+            status = client.get("/api/operations").json()["ai_budget"]
+            assert status["limits"]["concurrency"] == status["in_flight"] == 1
+            assert status["today"]["calls"] == 1
+            assert calls == [first]
+        finally:
+            release.set()
+        completed = pending.result(timeout=10)
+
+    if matching_first:
+        assert completed and run_import().status_code == 201
+    else:
+        assert completed.status_code == 201 and run_match()
+    status = client.get("/api/operations").json()["ai_budget"]
+    assert status["in_flight"] == status["today"]["reserved_micros"] == 0
+    assert status["today"]["calls"] == 2
+
+
+def test_rollout_can_settle_a_reservation_without_task_buckets(store):
+    engine, _ = store
+    budget = Budget("1", "2", "5")
+    day = NOW.date().isoformat()
+    month = day[:7]
+    with transaction(engine) as conn:
+        counter = {
+            "estimated_micros": 0, "reserved_micros": 80, "calls": 1,
+            "input_tokens": 0, "output_tokens": 0,
+        }
+        conn.execute(outbox.insert().values([
+            {"id": "ai-cost:" + month, "status": "quota", "data": counter},
+            {"id": "ai-day:" + day, "status": "quota", "data": counter},
+            {"id": "ai-reservation:legacy", "status": "quota", "data": {
+                "task": "matching", "month": month, "day": day, "estimated_micros": 80,
+            }},
+        ]))
+        usage = {"input_tokens": 3, "output_tokens": 2}
+        assert settle_request(conn, "ai-reservation:legacy", budget, usage) == 16
+        assert monthly_usage(conn, month)["estimated_micros"] == 16
+        assert task_usage(conn, "matching", month)["calls"] == 0
+
+
+def test_ai_settlement_keeps_admitted_rates_after_configuration_changes(store):
+    engine, _ = store
+    original = Budget("1", "2.25", "5", model="fixture-original")
+    replacement = Budget("1", "9", "15", model="fixture-replacement")
+    with transaction(engine) as conn:
+        reservation = reserve_request(conn, original, "material-drafting", NOW, 100)
+    with transaction(engine) as conn:
+        usage = {"input_tokens": 3, "output_tokens": 2}
+        assert settle_request(conn, reservation, replacement, usage) == 17
+        assert task_usage(conn, "material-drafting", "2026-11")["estimated_micros"] == 17
+        assert monthly_usage(conn, "2026-11")["reserved_micros"] == 0
+
+
+@pytest.mark.parametrize("limits", [
+    '{"unrecognized":{"daily_calls":1}}',
+    '{"matching":{"daily_calls":true}}',
+    '{"matching":{"daily_usd":NaN}}',
+    '{"matching":{"monthly_usd":2}}',
+    '{"matching":{"daily_usd":0.02,"monthly_usd":0.01}}',
+])
+def test_invalid_task_limits_fail_closed(limits):
+    with pytest.raises(ValueError, match="AI"):
+        Budget("1", "2", "5", task_limits=limits)
 
 
 @pytest.fixture
@@ -174,6 +382,90 @@ def prepare(engine, pdf, auto_submit=True):
 def notify(engine):
     assert deliver_one(engine, inbox_delivery, lambda: NOW)
     assert deliver_one(engine, inbox_delivery, lambda: NOW + timedelta(hours=22))
+
+
+def test_owner_erasure_clears_workspace_and_fences_active_writes(store):
+    engine, pdf = store
+    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)))
+    assert client.put("/api/profile", headers=AUTH, params={"revision": 0},
+                      json={"name": "Synthetic Private Owner"}).status_code == 200
+    assert client.post("/api/imports/resume-text", headers=AUTH, json={
+        "text": "Synthetic private evidence.",
+    }).status_code == 201
+    with transaction(engine) as conn:
+        revision = profile_row(conn).revision
+        conn.execute(artifacts.update().values(profile_revision=revision))
+        save_source(conn, Source(adapter="greenhouse", board="fixture", employer="Example"), NOW)
+        conn.execute(outbox.insert().values(
+            id="match-cost:2026-11", status="quota", data={"estimated_micros": 123},
+        ))
+        conn.execute(receipts.insert().values(attempt="fixture", data={"reference": "private"}))
+    assert client.put("/api/privacy/retention", headers=AUTH, json={
+        "revision": 0, "source_days": 30,
+    }).status_code == 200
+    body = {"profile_revision": revision, "confirmation": "DELETE WORKSPACE DATA"}
+    path = "/api/privacy/erase"
+    assert client.post(path, json=body).status_code == 401
+    wrong_phrase = client.post(path, headers=AUTH, json={**body, "confirmation": "delete"})
+    assert wrong_phrase.status_code == 422
+    assert client.post(path, headers=AUTH, json={**body, "profile_revision": 0}).status_code == 409
+    ident = prepare(engine, pdf, auto_submit=False)
+    row = state(engine, ident)
+    decide(engine, ident, row.data["version"], row.data["snapshot_id"], "approve", NOW)
+    intent = claim_one(engine, "demo", NOW)
+    assert intent and client.post(path, headers=AUTH, json=body).status_code == 409
+    run_intent(engine, intent, lambda key, package, _: {
+        "intent": key, "snapshot_hash": package["hash"], "reference": "synthetic-receipt",
+    }, lambda: NOW, verify=lambda *_: True)
+    assert state(engine, ident).status == "submitted"
+    with transaction(engine) as conn:
+        conn.execute(outbox.update().where(outbox.c.status == "queued").values(status="notifying"))
+    assert client.post(path, headers=AUTH, json=body).status_code == 409
+    with transaction(engine) as conn:
+        conn.execute(outbox.update().where(outbox.c.status == "notifying").values(status="queued"))
+    assert client.post(path, headers=AUTH, json=body).json() == {"status": "erased"}
+    assert client.post(path, headers=AUTH, json=body).status_code == 409
+    assert client.get("/api/profile", headers=AUTH).json()["profile"]["name"] == ""
+    assert client.get("/api/activity", headers=AUTH).json() == []
+    assert client.get("/api/review-policy", headers=AUTH).json()["paused"]
+    assert not client.get("/api/review-policy", headers=AUTH).json()["auto_submit"]
+    privacy = client.get("/api/privacy", headers=AUTH).json()
+    assert not any(privacy["counts"].values()) and privacy["retention"]["source_days"] is None
+    with engine.connect() as conn:
+        for table in (jobs, snapshots, attempts, receipts, import_batches, import_segments):
+            assert conn.execute(select(table)).first() is None
+        assert monthly_usage(conn, "2026-11")["estimated_micros"] == 123
+    engine.dispose()
+    assert client.get("/api/experience", headers=AUTH).json() == []
+
+
+def test_matching_finishes_charging_without_recreating_erased_data(store):
+    engine, _ = store
+    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)), headers=AUTH)
+    with transaction(engine) as conn:
+        save_fact(conn, Fact(
+            kind="skill", title="Synthetic skill", text="Synthetic reports.", provenance="Fixture",
+        ), "synthetic-skill", 1, "verified", insert=True)
+        revision = profile_row(conn).revision
+        update_jobs(conn, Source(adapter="greenhouse", board="fixture", employer="Example"), {
+            "posting": {"title": "Analyst", "description": "Synthetic work"},
+        }, datetime.now(UTC))
+
+    class Provider:
+        model = "synthetic-erasure"
+
+        def assess(self, *_):
+            erased = client.post("/api/privacy/erase", json={
+                "profile_revision": revision, "confirmation": "DELETE WORKSPACE DATA",
+            })
+            assert erased.status_code == 200
+            return Findings(requirements=[]), {"input_tokens": 12, "output_tokens": 8}
+
+    assert analyze_once(engine, Provider(), 1, Budget("1", "2", "5"))
+    with engine.connect() as conn:
+        assert conn.execute(select(assessments)).first() is None
+        assert conn.execute(select(jobs)).first() is None
+        assert monthly_usage(conn, datetime.now(UTC).strftime("%Y-%m"))["estimated_micros"] == 64
 
 
 def test_exact_deadline_restart_and_concurrent_claim(store):
@@ -386,7 +678,7 @@ def test_review_is_24_elapsed_hours_across_dst(store):
     assert deadline.astimezone(local_zone).hour == 23
 
 
-@pytest.mark.parametrize("result", ["valid", "invented", "stale", "budget", "disabled"])
+@pytest.mark.parametrize("result", ["valid", "invented", "stale", "budget", "disabled", "failure"])
 def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, result):
     engine, _ = store
     fact = Fact(kind="skill", title="SQL", text="Validated inventory with SQL.",
@@ -418,6 +710,8 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
                 }],
                 "claims": [{"index": 0, "text": fact.text}],
             }
+            if result == "failure":
+                raise ValueError("Synthetic response failure before usage was available")
             if result == "stale":
                 with transaction(engine) as conn:
                     save_fact(conn, fact, "fact", 2, "retired")
@@ -427,10 +721,21 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
             ), {"input_tokens": 12, "output_tokens": 8}
 
     monkeypatch.setenv("CAREER_AGENT_AI_DRAFTS_ENABLED", "0" if result == "disabled" else "1")
-    monkeypatch.setattr("career_agent.drafting.configured_provider", Provider)
-    monkeypatch.setattr("career_agent.drafting.configured_budget", lambda: Budget(
-        "0.000001" if result == "budget" else "1", "2", "5",
-    ))
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-key")
+    monkeypatch.setenv("CAREER_AGENT_AI_MONTHLY_USD", "0.000001" if result == "budget" else "1")
+    monkeypatch.setenv("CAREER_AGENT_AI_DAILY_USD", "")
+    monkeypatch.setenv("CAREER_AGENT_AI_DAILY_CALLS", "")
+    monkeypatch.setenv("CAREER_AGENT_AI_CONCURRENCY", "1")
+    monkeypatch.setenv("CAREER_AGENT_AI_TASK_LIMITS", "")
+    monkeypatch.setenv("CAREER_AGENT_AI_TASK_MODELS",
+                       '{"material-drafting":{"model":"synthetic-contract",'
+                       '"input_usd_per_million":"2","output_usd_per_million":"5"}}')
+
+    def connect(_key, model):
+        assert model == Provider.model
+        return Provider()
+
+    monkeypatch.setattr("career_agent.matching.OpenAIProvider", connect)
     response = client.post(f"/api/applications/{ident}/materials", json={
         "version": old.data["version"], "artifact_id": "artifact",
         "cover_letter": True, "use_ai": True, "questions": [
@@ -439,11 +744,13 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
         ],
     })
     assert response.status_code == {
-        "valid": 200, "invented": 503, "stale": 409, "budget": 429, "disabled": 503,
+        "valid": 200, "invented": 503, "stale": 409, "budget": 429, "disabled": 503, "failure": 503,
     }[result], response.text
     assert len(calls) == (0 if result in {"budget", "disabled"} else 1)
-    operations = client.get("/api/operations").json()
-    assert operations["ai_budget"]["estimated_micros"] == (64 if calls else 0)
+    usage = client.get("/api/operations").json()["ai_budget"]
+    assert usage["in_flight"] == 0
+    assert usage["estimated_micros"] == (64 if calls and result != "failure" else 0)
+    assert (usage["reserved_micros"] > 0) == (result == "failure")
     current = client.get(f"/api/applications/{ident}").json()
     if result != "valid":
         assert current["snapshot_id"] == old.data["snapshot_id"]
@@ -692,6 +999,9 @@ def test_worker_prepares_discovered_fixture_and_receives_one_timed_receipt(
     pdf = output.getvalue()
     submitted = []
     expected_fields = {**FORM, "tools": SCREENING_ANSWER}
+    tool_limit = 100
+    tool_label = SCREENING_QUESTION
+    requires_login = False
 
     class FixtureCompiler:
         variant = "test"
@@ -708,9 +1018,12 @@ def test_worker_prepares_discovered_fixture_and_receives_one_timed_receipt(
                 '<label>Email <input name="email" type="email" required></label>'
                 if self.path == "/contact"
                 else ('<label>Résumé <input name="resume" type="file" required></label>'
-                      f'<label>{SCREENING_QUESTION} '
-                      '<textarea name="tools" maxlength="100" required></textarea></label>')
+                      f'<label>{tool_label} '
+                      f'<textarea name="tools" maxlength="{tool_limit}" required></textarea>'
+                      '</label>')
             )
+            if requires_login and self.path == "/documents":
+                field = '<label>Passcode <input name="code" autocomplete="one-time-code"></label>'
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -773,9 +1086,58 @@ def test_worker_prepares_discovered_fixture_and_receives_one_timed_receipt(
                     assert answer["field"] == "tools" and answer["evidence_revisions"]
                 assert review_at(start)
                 initial = state(engine, ident)
-                revised_at = start + timedelta(hours=1)
-                requeue_controlled(engine, ident, initial.data["version"],
-                                   initial.data["snapshot_id"], revised_at)
+                assert review_at(start + timedelta(hours=22))
+                tool_limit = 80
+                expired_at = start + timedelta(hours=24)
+                assert review_at(expired_at)
+                held = state(engine, ident)
+                assert held.status == "held" and submitted == []
+                assert held.data["snapshot_id"] == initial.data["snapshot_id"]
+                requires_login = True
+                requeue_controlled(engine, ident, held.data["version"],
+                                   held.data["snapshot_id"], expired_at)
+                assert review_at(expired_at)
+                challenged = state(engine, ident)
+                assert challenged.status == "held"
+                assert "requires authentication" in challenged.data["reason"]
+                assert challenged.data["deadline"] is None
+                requires_login = False
+                tool_label = "Tools used"
+                mapped_at = expired_at + timedelta(minutes=5)
+                requeue_controlled(engine, ident, challenged.data["version"],
+                                   challenged.data["snapshot_id"], mapped_at)
+                assert review_at(mapped_at)
+                api_clock = mapped_at
+                monkeypatch.setattr("career_agent.review_api.now_utc", lambda: api_clock)
+                owner = TestClient(
+                    create_app(FakeProvider(), Settings("demo", TOKEN)), headers=AUTH,
+                )
+                path = f"/api/applications/{ident}"
+                package = owner.get(path).json()
+                assert package["status"] == "held"
+                assert package["mappable_fields"] == [{"name": "tools", "label": "Tools used"}]
+                assert package["form_changes"]["changed"] == ["tools"]
+                answer, = [row for row in owner.get("/api/experience").json()
+                           if row["kind"] == "answer"]
+
+                def map_current(current, revision, field="tools"):
+                    return owner.post(path + "/prepare", json={
+                        "version": current["version"], "snapshot_id": current["snapshot_id"],
+                        "mapping": {"field": field, "answer_id": answer["id"],
+                                    "answer_revision": revision},
+                    })
+
+                assert map_current(package, answer["revision"] + 1).status_code == 409
+                assert map_current(package, answer["revision"], "email").status_code == 409
+                assert map_current(package, answer["revision"]).status_code == 200
+                tool_limit = 70
+                assert review_at(mapped_at)
+                changed = owner.get(path).json()
+                assert changed["status"] == "held" and changed["deadline"] is None
+                assert changed["snapshot"]["materials"]["answers"][0]["status"] == "held"
+                revised_at = mapped_at + timedelta(minutes=1)
+                api_clock = revised_at
+                assert map_current(changed, answer["revision"]).status_code == 200
                 assert state(engine, ident).data["deadline"] is None
                 assert review_at(revised_at)
                 assert review_at(revised_at)
@@ -783,6 +1145,10 @@ def test_worker_prepares_discovered_fixture_and_receives_one_timed_receipt(
                 assert datetime.fromisoformat(state(engine, ident).data["deadline"]) == (
                     revised_at + timedelta(hours=24)
                 )
+                package = owner.get(path).json()
+                mapped, = package["snapshot"]["materials"]["answers"]
+                assert mapped["source"] == "owner_field_mapping"
+                assert mapped["value"] == SCREENING_ANSWER
                 assert review_at(revised_at + timedelta(hours=22))
                 engine.dispose()
                 assert not review_at(revised_at + timedelta(hours=24, seconds=-1))

@@ -35,15 +35,58 @@ The check runs in a non-root, networkless container with a read-only root
 filesystem. A synthetic portal listens on the container's own loopback.
 The container is given no database settings, AI key, or host file mounts.
 
-The optional controlled profile connects the regular worker to a separate
-browser through a shared Unix socket. Use a fresh Compose project and port
-bindings, demo mode, and a synthetic owner token.
+## Imported template acceptance
+
+With the materials profile running, send the synthetic acceptance script
+to the material worker. It uses its own temporary SQLite database and
+compiles through the shared spool.
 
 ```sh
-docker compose -p career-controlled --profile materials --profile controlled up --build --wait
-python -m scripts.smoke_controlled_compose
+docker compose --profile materials exec -T materials-worker python - < scripts/smoke_tex_templates.py
 ```
 
+The image and native prewarm script populate the offline cache for every
+supported font size. The check covers complete templates with reordered
+sections, selectable text, page count and text origins, owner-only
+downloads, and an unsupported edit that preserves the current PDF.
+
+## Clean-install walkthrough
+
+Use a fresh checkout, two empty Compose projects, and two environment files
+based on `.env.example`. Set `CAREER_AGENT_MODE=demo`, a synthetic owner
+token and a PostgreSQL password in each file. Give each project distinct
+loopback ports with `CAREER_AGENT_API_PORT` and `CAREER_AGENT_WEB_PORT`.
+Host Python and Node dependencies are only needed for native development
+or optional verification scripts.
+
+Start the onboarding project and open its dashboard. Sign in, save a
+synthetic owner profile, preview and import one résumé statement, verify it
+in **Import review**, and download **Export private JSON**.
+
+```sh
+docker compose -p career-onboarding --env-file /private/onboarding.env up --build --wait
+```
+
+Start the second project with the controlled and materials profiles. The
+controlled seed creates its own fixed synthetic profile and verified
+answers in the empty database. Sign in there, load applications, open
+**Inventory Analyst · Example Labs**, review the exact PDF and answers,
+and choose **Approve controlled submission**. Reload applications and open
+the record to see the confirmed synthetic receipt.
+
+```sh
+docker compose -p career-controlled --env-file /private/controlled.env \
+  --profile materials --profile controlled up --build --wait --wait-timeout 180
+```
+
+For a repeatable browser check, install the browser test lockfile and run
+`python -m scripts.smoke_clean_install onboarding --dashboard http://127.0.0.1:3041`
+or use the `controlled` phase with the second dashboard URL. Export the
+corresponding owner token before each run. The script defaults to Chrome.
+Run `python -m playwright install chromium` and set
+`SMOKE_BROWSER_CHANNEL=chromium` to use Playwright-managed Chromium.
+
+The controlled worker connects to a separate browser through a shared Unix socket.
 The native runner uses its existing local browser path. The Compose browser
 owns a synthetic loopback portal and accepts only preparation, submission,
 and receipt requests through the shared socket. Its synthetic receipt store
@@ -66,6 +109,28 @@ deadline. Run it again after the deadline to verify the reminder and confirmed
 receipt. Use `--wait-timed` to wait for and verify the receipt in one process.
 Keep the Docker host awake and the controlled stack running through the
 deadline.
+
+## Queue load and database recovery drill
+
+Start a fresh controlled demo in a reserved project such as
+`career-agent-queue-drill` with separate loopback ports. The drill requires
+one synthetic application awaiting review and writes to that disposable
+database. Set the two port variables and the owner token in the temporary
+environment file. Export the same owner token and loopback API URL before
+running the script.
+
+```sh
+docker compose -p career-agent-queue-drill --env-file /tmp/career-queue.env \
+  --profile materials --profile controlled up --build --wait --wait-timeout 180
+python -m scripts.smoke_queue_recovery --env-file /tmp/career-queue.env --count 1000
+```
+
+The drill adds matching tasks and inbox notices, advances the synthetic
+reminder's due time, and interrupts PostgreSQL. It verifies readiness
+recovery, preservation of the review deadline, reminder progress, and one
+confirmed receipt after owner approval while both queues are backlogged.
+Pass `--compose-exe docker-compose.exe` when using standalone Compose on
+Windows, and select a fresh reserved project with `--project` for a new run.
 
 ## Backup and restore
 
@@ -101,3 +166,28 @@ in-flight sends uncertain. Review the restored state before adjusting policy.
 To roll back revision 0009 after a new intent has been recorded for an
 application with a cancelled predecessor, restore a private pre-upgrade
 backup. Revision 0008's uniqueness constraint cannot represent both intents.
+
+## Retention and deletion
+
+Workspace privacy keeps import originals indefinitely by default. An owner
+can set a number of days measured from import. The review worker checks the
+policy hourly and removes up to 100 eligible batches per check. A batch
+becomes eligible once its age reaches the retention period and all its
+records have been reviewed. Structured records, evidence revisions, and
+application snapshots survive this scheduled cleanup.
+
+The dashboard requires the owner token and the exact phrase
+`DELETE WORKSPACE DATA` for a complete workspace reset. The reset clears
+the profile, facts, record revisions, import originals, generated documents,
+applications, receipts, sources, job history, and queued work from the
+active database. It resets retention settings, pauses submission, and
+preserves worker configuration, sign-in, and AI budget accounting. Retry
+after any active submission or notification finishes.
+
+Use **Export private JSON** for a portable career-bank copy before deletion.
+Backup files, downloaded copies, data at outside providers, and historical
+database storage or logs have their own deletion lifecycle. Database row
+deletion does not sanitize storage media. The compiler spool removes
+temporary artifacts separately. A restore from a pre-deletion backup can
+restore the deleted records, so keep each backup aligned with your
+retention and deletion policy.

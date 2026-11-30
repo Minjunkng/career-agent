@@ -4,6 +4,18 @@ Career Agent is a self-hosted recruitment assistant under development. It stores
 an owner’s career evidence, polls public employer job boards and can assess
 discovered roles against verified facts with a configured OpenAI model.
 
+External AI is off by default. The completion plan makes local matching of
+real jobs the default production workflow. In the current build, live
+discovery works without an API key and queues jobs for assessment. Automatic
+local assessment of those live jobs is pending. Optional AI assistance through
+the official ChatGPT plan-usage integration is also planned. The current
+OpenAI API integration uses separate billing. [Completion plan](COMPLETION_PLAN_V3.md)
+· [ChatGPT Plus billing and limits](https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus)
+
+Cover letters are optional. Leave optional letter fields blank and supply
+your own letter or complete the application manually when a portal requires
+one.
+
 ## Run the demo
 
 Use Python 3.14 and Node.js 24. In PowerShell, install the locked dependencies
@@ -27,6 +39,9 @@ For the containerized demo, start a Docker engine with Compose v2 and run
 the Moby engine and use `docker-compose.exe` if the Docker CLI cannot find the
 plugin. The API applies migrations to PostgreSQL before serving traffic. Both
 published ports bind to loopback.
+
+For a clean Docker walkthrough with synthetic onboarding and a confirmed
+application receipt, see the [clean-install walkthrough](docs/OPERATIONS.md#clean-install-walkthrough).
 
 ## Use the private career bank and live discovery
 
@@ -90,6 +105,26 @@ and can differ from your bill. The application waits for verified facts before
 starting paid matching. Without AI configuration it continues public discovery
 and keeps the jobs queued.
 
+Use `CAREER_AGENT_AI_TASK_MODELS` to override the model ID and both rates for
+`matching`, `material-drafting`, `resume-evidence-extraction`, or
+`synthetic-smoke`. Compose passes the same configuration to the API and
+analysis worker. Tasks without an override use the effective matching model
+and its rates. The matching task uses the existing `CAREER_AGENT_MATCH_*`
+settings when it has no override. An owner action with its own override
+can run with its API key and budget even when paid matching is disabled.
+
+```dotenv
+CAREER_AGENT_AI_TASK_MODELS='{"material-drafting":{"model":"your-model-id","input_usd_per_million":"2","output_usd_per_million":"5"}}'
+```
+
+The model ID and prices here are illustrative. Supply a model with Structured
+Outputs support and its input and output rates in USD per million tokens.
+The dashboard shows the active analysis model and configured owner-action
+models under **Usage by AI task**. Each request records its selected rates
+when it reserves budget and uses those rates to settle reported token usage.
+[OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) ·
+[OpenAI pricing](https://platform.openai.com/pricing/)
+
 With an authorized key, model and budget configured, run
 `python -m career_agent.worker --paid-ai-smoke` for one bounded synthetic
 request. This command may incur a charge and sends no profile information.
@@ -100,6 +135,71 @@ budget**. When the provider does not report usage, the request's estimated
 reservation remains charged against the applicable allowances. Set
 `CAREER_AGENT_AI_DAILY_USD` for a daily allowance below the monthly cap.
 
+Set `CAREER_AGENT_AI_DAILY_CALLS` to cap paid requests across all tasks per
+UTC day. For independent ceilings, set `CAREER_AGENT_AI_TASK_LIMITS` to a JSON
+object in the API and analysis worker environments. Compose passes the same
+value to both. This example caps matching and leaves budget for owner actions.
+
+```dotenv
+CAREER_AGENT_AI_DAILY_USD=1
+CAREER_AGENT_AI_MONTHLY_USD=10
+CAREER_AGENT_AI_DAILY_CALLS=30
+CAREER_AGENT_AI_TASK_LIMITS='{"matching":{"daily_usd":0.25,"monthly_usd":5,"daily_calls":20}}'
+```
+
+Task names are `matching`, `material-drafting`, `resume-evidence-extraction`,
+and `synthetic-smoke`. Each task can set any of `daily_usd`, `monthly_usd`,
+or `daily_calls`. Unset task limits inherit the shared ceilings. A call cap
+of zero blocks new requests within its scope. The separate matching call
+and concurrency settings still apply. A denied request makes no provider
+call. **Usage by AI task** shows counts, estimated spend, and reservations
+from the time this version starts recording split usage. Existing shared
+spend is retained.
+
+Set `CAREER_AGENT_AI_CONCURRENCY` to an integer from 1 to 100 to limit the
+simultaneous paid requests across the analysis worker, owner AI actions and
+the synthetic provider check. Leave it unset to allow the existing matching
+concurrency setting and spend limits to govern admission. Compose shares
+the setting across services. For native commands, use the same environment
+settings and database. The dashboard reports occupied slots. When all slots
+are busy, matching stays queued and owner actions return a retryable message.
+A returned request releases its slot. If its process exits without reporting
+completion, the slot becomes available after five minutes. Financial
+reservations remain allocated whenever the provider reports no usage.
+
+### Review structured résumé imports
+
+Choose **Group recognized career sections** when importing résumé text,
+selectable PDFs, or bounded LaTeX. The extractor groups explicit headings
+such as `Inventory Analyst | Example Labs | 2021-01-01 – 2024-01-31` under
+their career section and keeps wrapped bullet lines together. Use
+`YYYY-MM-DD – Present` for an ongoing role. Partial or ambiguous dates
+stay in the original text for review.
+
+Preview the extraction before saving drafts. In **Import review**, compare
+the original lines and their group with the extracted record, correct
+fields if needed, then save the edits as a draft or verify the record.
+Use **Extract one draft per line** to review source text line by line.
+Both local extraction modes work without a paid provider.
+
+For optional AI evidence selection in live dry run, set
+`CAREER_AGENT_AI_IMPORTS_ENABLED=1`, supply the API service key described under
+**Draft application materials with AI**, and configure the model, rates and
+shared budget above. The setting is off by default. The preview runs locally.
+**Extract drafts with AI** sends candidate résumé
+statements for selection and charges the shared budget. Common contact
+patterns and recognizable instruction lines are filtered before sending.
+Selected statements keep their original wording and source references,
+and still require owner verification.
+
+### Workspace privacy
+
+Use **Workspace privacy** in the signed-in dashboard to set an optional
+retention period for reviewed import originals or delete active workspace
+data. **Export private JSON** saves a portable copy of the profile and
+career records. For deletion scope and backup handling, see
+[deployment and recovery](docs/OPERATIONS.md#retention-and-deletion).
+
 ### Draft application materials with AI
 
 Matching can select a focused set of verified résumé statements. The
@@ -107,7 +207,7 @@ compiler preserves coverage of supported mandatory requirements when it
 fits the résumé to the page limit.
 
 In live dry run, set `CAREER_AGENT_AI_DRAFTS_ENABLED=1` and configure the
-same matching model and budget. For Compose, supply the API service key via
+model, rates and shared budget above. For Compose, supply the API service key via
 `CAREER_AGENT_DRAFT_OPENAI_API_KEY`. For a native API process, use
 `OPENAI_API_KEY`. The feature is disabled by default.
 

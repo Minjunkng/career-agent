@@ -3,7 +3,7 @@
 **Revision:** 2.0 • 2026-11-28  
 **Existing repository:** https://github.com/Minjunkng/career-agent  
 **Audience:** Codex in VS Code and future maintainers  
-**Authority:** This completion plan consolidates and supersedes the earlier implementation roadmap. Preserve confirmed product requirements and working code. User-approved changes take precedence.
+**Authority:** [COMPLETION_PLAN_V3.md](COMPLETION_PLAN_V3.md) is the current backlog. This plan supplies supporting requirements. User-approved changes take precedence.
 
 ## 0. Codex execution contract — start here
 
@@ -22,7 +22,7 @@ The preceding conversation's review of the published main branch reported a basi
 
 ### 0.2 Non-negotiable product acceptance target
 
-A real user installs the released app, imports and verifies career experience once, configures desired roles/locations/sources, connects their own AI provider, and enables an explicit standing 24-hour auto-submission policy. The service automatically polls live sources, discovers new jobs as they appear on subsequent polls, ranks them using stored facts, builds a truthful tailored LaTeX/PDF and answers, fills supported application forms, notifies the user, exposes the exact material for review, and submits after approval or 24 hours of no intervention if all gates pass. Results and confirmed receipts are recorded. It continues across restarts and does not require manual URL entry or copy/paste for supported sources. A fixture-only flow is a development achievement, **not full product completion**. Live discovery is a mandatory first-class capability; a real external submission capability must be demonstrably permitted and validated before claiming it works. No universal job coverage or submission guarantee.
+A real user installs the released app, verifies career evidence, configures roles and sources, and enables a scoped 24-hour policy. The service continuously polls live sources, ranks new jobs locally, builds a tailored LaTeX/PDF and grounded screening answers, fills supported forms, notifies the owner and submits under the authorized policy. It persists exact reviewed materials and confirmed receipts across restarts. The default requires zero external AI spend. Verify real discovery and specifically authorized real submission before claiming live end-to-end capability.
 
 ### 0.3 Completion labels and work rules
 
@@ -40,7 +40,7 @@ Confirmed product requirements:
 - Continuous, automatic job discovery across as many permitted sources as feasible, including direct employer job boards. Aim for maximum relevant coverage, not a false promise of finding every job on the internet.
 - A reusable, editable career knowledge bank containing actual experience, skills, education, projects, accomplishments, approved résumé bullets and application answers.
 - Explainable compatibility assessment, ranking, eligibility checks and preference filtering.
-- Automatic résumé content selection, truthful tailoring, arrangement within LaTeX templates, compilation to PDF and validation. Generate tailored cover letters and screening responses when required.
+- Select and tailor verified résumé content, compile it to PDF, and prepare grounded screening answers. Cover-letter generation is optional. If a required letter is missing, request owner-supplied content or route to manual completion.
 - Automatic browser form completion and document uploads on supported, permitted application sites.
 - Final review with both editable LaTeX and compiled PDF preview, full application answers, and approve/reject/hold controls.
 - **24-hour opt-out review:** once a complete, validated application is ready and the user has been notified, allow immediate approval or rejection/hold. If the user takes no action for 24 hours, submit automatically under their explicitly enabled standing policy, provided all submission checks still pass.
@@ -105,7 +105,7 @@ The UI accesses state through authenticated API endpoints, not directly through 
 
 ## 4. AI responsibilities and integration contract
 
-AI is callable intelligence, not the scheduler or operating system. Codex writes and maintains the software; deployed Python code calls an AI provider at runtime. Cloud inference requires a separately configured API account/key and billing; a ChatGPT/Codex subscription is not the application's API credential. No dedicated GPU is needed for the cloud path. A future local model provider may be added without replacing the workflow.
+Deterministic local matching and verified material selection are the defaults. For optional AI assistance, prefer the official ChatGPT plan-usage path for eligible open-source apps with explicit owner consent. Default to owner-triggered assistance, one in-flight request, and zero separately billed API or extra-credit spend. When plan access is unavailable or exhausted, keep the local workflow running. Separate OpenAI API billing remains an optional advanced configuration. [OpenAI plan-usage documentation](https://developers.openai.com/siwc/token-sharing-open-source) · [ChatGPT Plus billing and limits](https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus)
 
 | Stage | AI role | Deterministic code role |
 |---|---|---|
@@ -140,7 +140,7 @@ Use UUIDs, UTC timestamps, foreign keys, uniqueness constraints and explicit mig
 | `requirements`, `match_assessments` | Requirement type, evidence, match level, confidence, rationale, missing/unknown, score version |
 | `application_policies` | Filters, thresholds, caps, budget, approval window, auto-submit opt-in, global pause, revision |
 | `applications`, `application_versions` | Job link, state, exact immutable review snapshot, document/answer/form hashes, deadlines, policy version |
-| `document_artifacts`, `form_fields`, `application_answers` | Versioned .tex/.pdf/cover letter, checksums, evidence-backed answers, field mapping and required flags |
+| `document_artifacts`, `form_fields`, `application_answers` | Versioned LaTeX and PDF, optional attachments, checksums, evidence-backed answers, field mapping and required flags |
 | `submission_attempts`, `receipts` | Attempt ID, state, timestamps, confirmation/ref, uncertainty and reconciliation |
 | `workflow_tasks`, `outbox`, `notifications`, `audit_events`, `ai_usage` | Durable operation tracking, retries, events, notification success, budgets and traceability |
 
@@ -150,7 +150,7 @@ Use unique `(source, external_job_id)` and deduplication across sources using ca
 
 ### 6.1 Setup and career knowledge bank
 
-Provide a guided first-run wizard: local owner account, profile, source/employer list, job preferences, AI provider/key, notification test, dry-run mode, submission policy and optional explicit auto-submit opt-in. The product should be useful without any paid AI provider in demo mode. Include resume import (PDF/text/LaTeX where feasible), structured manual editing, bulk JSON/CSV import/export, evidence provenance and approval workflow. Extracted facts are drafts until verified. Maintain unlimited master experience rather than only one-page résumé text. User corrections propagate through profile revisions and invalidate stale match/document caches. Approved answers must be reusable only in appropriate contexts; salary/citizenship/authorization answers can become stale. Never infer protected demographic attributes, disability, legal attestations or consent.
+Guide first-run setup of the local owner account, profile, sources, preferences, notification test and optional explicit submission policy. The core workflow uses local processing. Present AI connection as an optional step. Support résumé import, manual editing, bulk data exchange and evidence verification. Keep extracted facts as drafts until verified and propagate corrections through profile revisions. Restrict approved answers by scope and expiration. Protected facts, legal attestations and consent require the owner to provide them.
 
 ### 6.2 Job discovery
 
@@ -166,7 +166,7 @@ Proposed initial weighting: skills 30%, relevant experience 25%, responsibilitie
 
 ### 6.4 Document and answer generation
 
-AI produces structured content plans referencing approved bullet/evidence IDs, with section ordering and suggested wording. Render trusted, version-controlled LaTeX templates using escaped content. Do not allow model-generated arbitrary commands or shell escape. Support simple ATS-friendly templates, editable `.tex` source and PDF preview. Compile in an isolated process/container with strict resource limits, no network, pinned/pre-cached packages, no access to secrets, and timeout. Treat user-edited LaTeX as untrusted too. Validate compilation, page limits, selectable text, extracted expected content, formatting warnings, dates, metrics, and evidence traceability. If too long, remove lower-ranked points before reducing legibility. Save source, PDF, content plan, template version and hashes. Include optional cover letters with the same factual constraints.
+Build structured content plans locally from approved evidence and bullets. Optional AI may suggest ordering or wording subject to evidence validation. Render escaped content in versioned, ATS-friendly LaTeX templates with editable source and PDF preview. Compile untrusted source in a resource-bounded, offline sandbox with pinned packages and no credentials or shell escape. Validate page limits, selectable text, formatting, dates, metrics and evidence traceability. Remove lower-ranked points before reducing legibility. Store the source, PDF, content plan, template version and hashes.
 
 Use approved answer bank entries for exact/semantically equivalent questions only when context and freshness allow. Draft novel narrative answers with supporting evidence; unanswered required fields block auto-submit. User review can approve a new reusable answer explicitly. Do not treat AI-generated answers as verified facts. Never manufacture references, assessments, signatures, declarations or qualifications. Sensitive voluntary demographic questions should use a configured truthful response/decline option, or be left for user review where required.
 
@@ -182,7 +182,7 @@ Preserve the exact field/value/document manifest to review. Browser sessions nee
 
 This supersedes any earlier rule requiring manual approval of every application. The 24-hour window is an opt-out review period, not indefinite waiting for affirmative approval. It is enabled only after the user explicitly configures standing consent during onboarding or settings; default installations and demo/test mode cannot submit externally. Approved applications submit immediately when checks pass; no-response applications submit at the deadline if all checks pass.
 
-1. Complete and validate materials and required answers. Store immutable snapshot of LaTeX, PDF, cover letter, form answers, original job version, policy/profile version and checksums. Preparation alone cannot trigger submission.
+1. Complete and validate materials and required answers. Store the immutable LaTeX, PDF, exact form answers, any owner-provided attachments, job and policy/profile versions, and checksums. Preparation ends before submission.
 2. Deliver a review notification via configured channel, containing a secure dashboard link, job summary and deadline. Start `review_started_at` and `auto_submit_at = review_started_at + 24h` only after successful notification handoff and review availability. If notification fails, retry and hold rather than silently starting the timer. Display timestamps in user timezone; store UTC.
 3. User can approve immediately, reject, hold indefinitely, edit or regenerate. Hold/reject cancels scheduled submission. Editing creates a new immutable snapshot and restarts the full review window after validation and notification; never silently modify an approved snapshot.
 4. Send a reminder 2 hours before deadline (proposed configurable default). If no response by deadline and auto-submit remains enabled, the worker claims the application atomically and executes final deterministic gates. If reminder delivery fails, use a documented conservative policy (hold by default).
@@ -195,7 +195,7 @@ Persist deadline, snapshot checksum, policy revision, consent, state and attempt
 
 ### 6.7 Dashboard, tracking and notifications
 
-Responsive, accessible dashboard with: overview/automation controls; discovered jobs and evidence-backed match details; experience/answer bank; résumé studio with rendered PDF and editable LaTeX side-by-side; application review queue ordered by deadline; answers/cover-letter review; application history and receipts; source health and errors; AI usage/budgets; settings and emergency pause. Clearly distinguish simulated, prepared, scheduled, submitted, held and uncertain states. Include filters and batch approvals/rejections (explicitly select items). Show original job link, requirement evidence, exact artifact version, validation warnings, deadline/timezone and state transition history.
+Provide a responsive dashboard with automation controls, discovered jobs, matching evidence, the career and answer bank, PDF preview and editable LaTeX, review deadlines, answers and supplied attachments, application history, receipts, source health, optional AI usage and emergency pause. Show workflow states, original posting links, cited evidence, exact artifact versions, warnings and transition history. Support filtering and explicit selection for batch decisions.
 
 Provide one initial notification transport (SMTP or another documented provider), a local test transport and an extensible interface. Notify on ready, reminder, confirmed submission, exception and optional daily summary. Use secure authenticated links, avoid attaching sensitive documents by default, and do not expose the dashboard publicly without secure auth/TLS. For remote access recommend a VPN/private network; no public port-forwarding by default.
 
@@ -303,13 +303,15 @@ application:
   hold_on_notification_failure: true
   global_pause: false
 ai:
-  provider: fake # demo; select openai when configured
+  provider: local # production default
+  external_requests: false
+  external_concurrency: 1
   models:
     extraction: null
     matching: null
     writing: null
     browser: null
-  monthly_budget_usd: 30 # illustrative, user adjustable
+  external_monthly_budget_usd: 0
 notifications:
   transport: local_test
 ```
@@ -350,19 +352,19 @@ Use these completion milestones instead of the old scaffold-first roadmap. Keep 
 
 ### C3 — Runtime AI and evidence-backed matching
 
-- [ ] Implement the provider abstraction and production OpenAI provider with schema-constrained response parsing; keep FakeProvider solely in demo/testing. Configurable model IDs, provider key, task models, connection test, timeouts, backoff, error/refusal handling and quotas. No silent fallback to synthetic result in live mode. Provider key never returned to UI, prompts or logs.
+- [ ] Use the provider interface for optional ChatGPT plan usage or separately billed OpenAI requests. Validate model capabilities, schemas, connection state, timeouts, refusals and quotas. Keep FakeProvider in demo and tests. Keep external credentials out of frontend responses, prompts and logs.
 - [ ] Implement deterministic prefilters, requirement extraction, evidence retrieval, requirement-level direct/transferable/partial/missing/unknown decisions with verified evidence IDs, and deterministic score/eligibility/ranking. Keep eligibility separate from score and distinguish unknown from false. Provide configurable score thresholds and ranking preferences; preserve scoring version, job version and evidence revision.
 - [ ] Build automatic processing from discovery events. Reject invalid evidence references, suspicious output or unsupported claims. Cache analysis by version keys and charge actual provider usage where available. Invalidate when requirements/profile/scoring policy change. Expose token usage, cost and failure reasons.
 - [ ] Make matching UI show requirement/source text, cited experience, gaps, score and why job was shortlisted or held. Support feedback and explicit manual override of preferences, never factual fabrication or bypass of eligibility/submission gates.
-- [ ] Use a labeled synthetic evaluation set and add profile/job regression cases. With owner-configured real AI key and synthetic/minimized profile, perform a real API smoke test and record provider/model/schema result without credentials or personal data.
-- **Gate:** real discovered job automatically assessed against persisted verified experience (or clearly documented synthetic profile for testing) by configured live provider. Score calculation and evidence checks pass tests; provider failure is visible and retriable/held rather than faked.
+- [ ] Use a labeled synthetic evaluation set and add profile/job regression cases. Validate an optional AI mode with a scoped synthetic smoke test after the owner authorizes it. Record provider, model and schema evidence with credentials and private data omitted.
+- **Gate:** an unattended real posting is assessed against stored, verified evidence using local processing. Verify the score, citations and eligibility decisions independently. Report optional provider outcomes separately.
 
 ### C4 — Automatic application materials and document review studio
 
-- [ ] Add document-generation tasks triggered by qualifying policy: retrieve verified bullets, plan sections, choose/tailor/reorder content, create tailored cover letter and answers as required. Answer bank lookup uses semantic context plus reuse scope and freshness; new generated answers are drafts and not silently promoted to reusable verified facts.
+- [ ] Generate résumés and prepare screening answers for qualifying postings using verified facts and approved wording. Check answer scope and expiry. Keep suggested answers as drafts until the owner approves them. Required letters use owner-supplied content or manual completion.
 - [ ] Render trusted Jinja2 LaTeX templates; safely escape generated content. Use pinned offline TeX toolchain, isolated resource-bounded compiler with shell escape disabled, no network or secret access. Validate exact evidence IDs and factual wording, compilation, page count, PDF selectable text/extraction, expected content and file size. If too long, select lower-priority content to remove; bounded repair loop, never endlessly shrink fonts.
-- [ ] Save immutable application-version artifacts (`.tex`, `.pdf`, letter, answers, evidence manifest, hashes, template version, model/prompt/schema versions). Store securely in runtime volume; no generated documents in Git. Provide artifact access control and safe retention.
-- [ ] Implement responsive PDF preview, LaTeX source editing, per-section regeneration, before/after diff, answer/letter editor and validation results. Treat edited LaTeX as untrusted and compile in same sandbox. Edits make a new version, cancel stale deadlines and invalidate previous form preparation.
+- [ ] Store immutable résumé files, screening answers, owner-supplied attachments and evidence references with hashes and the relevant versions. Keep them in private runtime storage with access controls and retention.
+- [ ] Provide responsive PDF preview, LaTeX and answer editing, section regeneration, diffs and validation results. Compile edited LaTeX in the same sandbox. Record a new version after edits and invalidate prior preparation and deadlines.
 - **Gate:** qualifying job automatically produces a real compiled PDF using the user's approved experience; generated claims trace to evidence; PDF and source are reviewable; malformed/unsafe LaTeX and unsupported facts are blocked. No fake PDF or placeholder preview in production.
 
 ### C5 — Automatic form filling (real adapter + controlled test platform)
@@ -377,7 +379,7 @@ Use these completion milestones instead of the old scaffold-first roadmap. Keep 
 ### C6 — 24-hour review, safe timed submission, receipts and tracking
 
 - [ ] Build state machine and durable review timing in section 6.6. Create `ready_for_review` only when docs, full answer/form manifest and eligibility pass validation. Notify owner with secure link, exact version and UTC deadline rendered in local timezone; start review clock after complete application and confirmed dispatch to configured notification channel (delivery to provider is not proof user read it). Default review duration exactly 24 hours.
-- [ ] Add review UI: job link and fit, PDF preview and editable LaTeX, cover letter, answers, verification/gaps, scheduled submission timestamp, approve now, reject, hold/edit, global pause. Explicit opt-in to standing auto-submit; without opt-in no live auto-submit. On edit restart clock after new validated version and notification. Keep immutable versions. Send configurable reminder (proposed 2h before); hold on required notification failure rather than silent submit.
+- [ ] Provide review of the posting, fit, PDF, editable LaTeX, answers, attachments and evidence gaps. Show the scheduled time and support approve now, reject, hold, edit and global pause. Start a fresh window after a validated edit and notification. Keep immutable versions, send a configurable reminder, and hold for required notification failures.
 - [ ] Implement deterministic due-task and immediate-approval paths through identical validation gates. Recheck job open, policy revision/opt-in, global pause, cap/budget, exact artifact/form/version hashes, unresolved issues, permitted adapter, verified claims and notification status. Enforce no live submission in demo/dry-run. Short job deadline is a notification/urgent review, not silent shortening of 24h.
 - [ ] Protect concurrency using DB transaction + row/version checks, durable attempt ledger and unique application/attempt constraints; arbitrate reject/hold/pause before external action begins. Once irreversible request is in flight, do not claim it can be canceled. Use explicit unknown outcome and reconciliation instead of blind retries. Provider idempotency key only if actually supported. Do not promise exactly-once external delivery where impossible; ensure at-most-one unreconciled attempt.
 - [ ] Save confirmation evidence (receipt ID/status/time and redacted proof), exact submitted snapshot and audit events. Show confirmed, failed, held, uncertain and manual statuses distinctly; do not mark submitted solely because button was clicked or HTTP returned 200. Notify after confirmation.
@@ -406,7 +408,7 @@ Use these completion milestones instead of the old scaffold-first roadmap. Keep 
 - [ ] Add/update README quickstart, `.env.example`, sample profile and fixture sources, Docker install with demo and live dry-run, onboarding guide, supported-source capability table, AI billing/keys, review policy and opt-in, operations/backups/security/privacy docs, troubleshooting, contributor and adapter guide, SECURITY.md, release/changelog and CI. No actual maintainer credentials required.
 - [ ] Fresh-install test from clean clone using only documented steps; run full unit/integration/browser tests; run lint/type checks, secret scan (tracked files/history), dependency/license/security review and test isolated build. CI must not access real job application endpoints or require actual credentials; optional live read-only smoke tests explicitly separated from CI.
 - [ ] Publish/commit scoped tested changes to existing remote when authorized; tag release only when its documented scope is accurate. Report commit SHA, actual test results, supported and blocked live capabilities, installation steps and outstanding risks. No public publication or permission changes without authorization; if remote credentials unavailable, continue locally and report next action.
-- **Gate:** another person can clone and install their own private instance, populate their own profile, connect their own AI provider and sources, run the autonomous workflow and control 24-hour submission. Release status distinguishes actual live capability from fixture/demo. Keep issue backlog for real integration blockers; no false green status.
+- **Gate:** another person can clone and install a private instance, populate their profile and sources, and run the supported 24-hour workflow without external AI credentials. Report controlled and live acceptance separately.
 
 ### 10.1 Milestone handoff record (append to docs/PROGRESS.md)
 
@@ -495,8 +497,8 @@ No single test or mock proves production readiness. Report each item with eviden
 
 - [ ] A new user can install from the existing repository using documented instructions, sign in, import/verify career evidence, store reusable bullets and answers, and manage preferences. Data persists across restart.
 - [ ] At least Greenhouse and Lever live read-only discovery adapters implemented, tested and live-verified where access permits; Ashby and authorized employer sources extend coverage. A scheduler polls automatically, handles additions/changes/closures/duplicates, and routes qualifying new jobs without manual URL input. Source coverage and health visible.
-- [ ] Live AI provider actually performs schema-validated matching and tailoring using persisted verified experience; production does not silently use FakeProvider. Deterministic ranking and eligibility, budgets and traceability demonstrated.
-- [ ] Application pipeline creates real LaTeX/PDF, letter and answers, validates documents and facts, and shows exact immutable reviewed versions; user can edit, approve, reject or hold.
+- [ ] Local matching automatically ranks real postings against persisted verified evidence and explains gaps, eligibility and score. Verify any optional AI provider separately.
+- [ ] The application pipeline produces real LaTeX/PDF and grounded screening answers, validates them and keeps immutable snapshots. The owner can edit, approve, reject or hold.
 - [ ] Browser automation fills real supported application forms where permitted; generic fallback constrained; unsupported portals clearly marked with manual handoff. At least one permitted live end-to-end application submission path verified with explicit authorization and receipt before claiming full live automation.
 - [ ] 24-hour opt-out policy is enabled by explicit standing consent; countdown after readiness and notification; automatic submission after inactivity, immediate approval, cancellation, hold/edit, reminders, restart and reconciliation all validated. No per-application approval required after timeout for an eligible application with valid standing policy.
 - [ ] Always-on background services, persistent tasks, monitoring, restart recovery, backups, owner authentication and secure remote review validated. Closing browser/editor does not stop work.

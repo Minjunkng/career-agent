@@ -1,8 +1,14 @@
-"""Reading order for selectable-text résumé PDFs."""
+"""Reading order and conservative draft extraction for résumé imports."""
 
 import re
+from datetime import date
 
 GUTTER = re.compile(r"(?<=\S) {4,}(?=\S)")
+BULLET = re.compile(r"^(?:[-*•▪]\s+|\d{1,2}[.)]\s+)")
+ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+DATE_SEPARATOR = re.compile(r"\s*(?:[–—]|\s+-\s+|\s+to\s+)\s*", re.IGNORECASE)
+GROUP_SECTIONS = {"experience", "education", "project"}
+NON_EVIDENCE_SECTIONS = {"contact", "summary", "profile", "references"}
 
 
 def pdf_segments(pages, *, columns=False):
@@ -53,3 +59,112 @@ def pdf_segments(pages, *, columns=False):
         result.extend(left_rows)
         result.extend(right_rows)
     return result
+
+
+def group_fields(line):
+    parts = [item.strip() for item in line.split("|")]
+    if len(parts) not in {2, 3} or any(not 1 <= len(item) <= 200 for item in parts):
+        return None
+    role, organization, *dates = parts
+    values = {"title": role, "organization": organization}
+    if not dates:
+        return values, []
+    tokens = DATE_SEPARATOR.split(dates[0])
+    try:
+        if len(tokens) != 2 or not ISO_DATE.fullmatch(tokens[0]):
+            raise ValueError
+        start = date.fromisoformat(tokens[0])
+        end = None
+        if tokens[1].casefold() not in {"present", "current"}:
+            if not ISO_DATE.fullmatch(tokens[1]):
+                raise ValueError
+            end = date.fromisoformat(tokens[1])
+        if end is not None and end < start:
+            raise ValueError
+    except ValueError:
+        return values, ["Dates need owner review. Use an exact date range if known."]
+    return {**values, "started_on": start, "ended_on": end}, []
+
+
+def extracted_claims(segments, sections):
+    """Group explicitly labelled roles and keep each claim linked to its original lines."""
+    def section_of(segment):
+        return sections.get(segment["text"].strip().rstrip(":").casefold())
+
+    if not any(section_of(segment) for segment in segments):
+        return None
+
+    claims = []
+    kind = None
+    heading = group = None
+    fields, warnings = {}, []
+    group_has_claim = False
+    bullet_lines = []
+    previous_scope = None
+
+    def emit(lines):
+        nonlocal group_has_claim
+        source = {**lines[0], "segments": list(lines), "warnings": warnings}
+        if heading:
+            source["heading"] = heading
+        if group:
+            source["group"] = group
+        body = "\n".join(
+            BULLET.sub("", item["text"].strip()) if index == 0 else item["text"].strip()
+            for index, item in enumerate(lines)
+        )
+        if body:
+            claims.append(({
+                "kind": kind, "title": f"Résumé line {len(claims) + 1}", "text": body, **fields,
+            }, source))
+            group_has_claim = True
+
+    def flush():
+        if bullet_lines:
+            emit(bullet_lines)
+            bullet_lines.clear()
+
+    def finish_group():
+        flush()
+        if group and not group_has_claim:
+            emit([group])
+
+    for segment in segments:
+        scope = (segment.get("page"), segment.get("column"))
+        if scope != previous_scope:
+            finish_group()
+            kind, heading, group = "experience", None, None
+            fields, group_has_claim = {}, False
+            warnings = ["This line is outside a recognized career section."]
+            previous_scope = scope
+        line = segment["text"].strip()
+        section = section_of(segment)
+        if section or line.rstrip(":").casefold() in NON_EVIDENCE_SECTIONS:
+            finish_group()
+            kind, heading, group = section, segment if section else None, None
+            fields, warnings, group_has_claim = {}, [], False
+            continue
+        if not kind:
+            continue
+        if kind in GROUP_SECTIONS and not (segment.get("bullet") or BULLET.match(line)):
+            if parsed := group_fields(line):
+                finish_group()
+                fields, warnings = parsed
+                group, group_has_claim = segment, False
+                continue
+        if segment.get("bullet") or BULLET.match(line):
+            flush()
+            bullet_lines.append(segment)
+        elif (bullet_lines and segment["line"] == bullet_lines[-1]["line"] + 1
+              and indentation(segment) > indentation(bullet_lines[0])):
+            bullet_lines.append(segment)
+        else:
+            flush()
+            emit([segment])
+    finish_group()
+    return claims
+
+
+def indentation(segment):
+    text = segment["text"].expandtabs(4)
+    return len(text) - len(text.lstrip())

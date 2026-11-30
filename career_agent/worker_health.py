@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 
-from career_agent.ai_budget import daily_usage, monthly_usage
+from career_agent.ai_budget import TASKS, active_requests, daily_usage, monthly_usage, task_usage
 from career_agent.discovery import sources, stamp
 from career_agent.matching import assessments
 from career_agent.storage import applications, events, outbox, transaction
@@ -19,7 +19,7 @@ def write_heartbeat(engine, role, capabilities, now, *, ai_limits=None):
             conn.execute(outbox.insert().values(id=ident, status="heartbeat", data=data))
 
 
-def operation_status(conn, now):
+def operation_status(conn, now, *, api_limits=None, api_models=None):
     workers = []
     grace = timedelta(minutes=2)
     for row in conn.execute(select(outbox.c.data).where(
@@ -42,6 +42,24 @@ def operation_status(conn, now):
     )).scalar_one_or_none() or {}
     month = monthly_usage(conn, day[:7])
     limits = [row["ai_limits"] for row in workers if row["recent"] and "ai_limits" in row]
+    matching_fields = ("daily_matching_calls", "matching_concurrency", "matching_model")
+    matching_limits = [{name: item[name] for name in matching_fields if name in item}
+                       for item in limits]
+    shared_limits = [
+        {"daily_calls": None, "task_limits": {}, "concurrency": None, **{
+            name: value for name, value in item.items() if name not in matching_fields
+        }}
+        for item in limits
+    ]
+    if api_limits is not None:
+        shared_limits.append(api_limits)
+    limits_conflict = (
+        any(item != shared_limits[0] for item in shared_limits[1:])
+        or any(item != matching_limits[0] for item in matching_limits[1:])
+    )
+    models = dict(api_models or {})
+    if not limits_conflict and matching_limits and matching_limits[0].get("matching_model"):
+        models["matching"] = matching_limits[0]["matching_model"]
     notification_test = conn.execute(select(outbox.c.status, outbox.c.data).where(
         outbox.c.data["type"].as_string() == "review_notice",
         outbox.c.data["kind"].as_string() == "test",
@@ -80,9 +98,16 @@ def operation_status(conn, now):
         "ai_budget": {
             **month,
             "today": daily_usage(conn, day),
+            "in_flight": len(active_requests(conn, now)),
             "month_utc": day[:7],
-            "limits": limits[0] if limits and all(item == limits[0] for item in limits) else None,
-            "limits_conflict": bool(limits and any(item != limits[0] for item in limits)),
+            "limits": ({**shared_limits[0], **(matching_limits[0] if matching_limits else {})}
+                       if shared_limits and not limits_conflict else None),
+            "limits_conflict": limits_conflict,
+            "tasks": {task: {
+                "today": task_usage(conn, task, day),
+                "month": task_usage(conn, task, day[:7]),
+                "configuration": models.get(task),
+            } for task in TASKS},
         },
         "notification_test": {
             "status": notification_test.status,

@@ -15,9 +15,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from career_agent.demo import DEMO_EVIDENCE, DEMO_JOB, Assessment, AssessmentProvider, FakeProvider
 from career_agent.discovery import discovery_router, stamp
 from career_agent.documents import artifacts, retry_artifact, save_job_style
+from career_agent.drafting import DraftBudgetExhausted, DraftUnavailable
+from career_agent.import_ai import imports_enabled, select_import_evidence
 from career_agent.knowledge import Profile, knowledge_router, profile_row, records
 from career_agent.matching import active_match_config, assessments
 from career_agent.materials import PreviewRequest, preview_package
+from career_agent.privacy import privacy_router
 from career_agent.review import ReviewConflict, current_artifact
 from career_agent.review_api import review_router
 from career_agent.settings import Settings
@@ -57,7 +60,8 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
 
     @api.get("/mode")
     def mode() -> dict[str, str | bool]:
-        return {"mode": settings.mode, "owner_configured": settings.owner_token is not None}
+        return {"mode": settings.mode, "owner_configured": settings.owner_token is not None,
+                "ai_import_enabled": imports_enabled(settings.mode)}
 
     @api.get("/health")
     def health() -> dict[str, str]:
@@ -81,7 +85,18 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
             raise HTTPException(404, "Demo is unavailable in this mode")
         return provider.assess(DEMO_JOB, DEMO_EVIDENCE)
 
-    api.include_router(knowledge_router(require_owner))
+    def extract_import(engine, entries):
+        try:
+            return select_import_evidence(engine, entries)
+        except DraftBudgetExhausted as error:
+            raise HTTPException(429, str(error)) from None
+        except DraftUnavailable as error:
+            raise HTTPException(503, str(error)) from None
+
+    api.include_router(knowledge_router(
+        require_owner, ai_extract=extract_import if imports_enabled(settings.mode) else None,
+    ))
+    api.include_router(privacy_router(require_owner))
     api.include_router(discovery_router(require_owner, settings.mode))
     api.include_router(review_router(Depends(require_owner), settings.mode))
 

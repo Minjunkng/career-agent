@@ -12,8 +12,14 @@ from openai import OpenAI, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import JSON, Column, ForeignKey, Integer, String, Table, func, select
 
+from career_agent.ai_budget import (
+    REQUEST_LEASE,
+    ProviderBusy,
+    configured_task_model,
+    reserve_request,
+    settle_request,
+)
 from career_agent.ai_budget import Budget as Budget
-from career_agent.ai_budget import reserve_request, settle_request
 from career_agent.discovery import stamp
 from career_agent.knowledge import Profile, profile_row, records
 from career_agent.storage import jobs, metadata, outbox, transaction
@@ -62,6 +68,8 @@ class MatchProvider(Protocol):
 
 
 class OpenAIProvider:
+    requires_evidence_excerpts = True
+
     def __init__(self, key: str, model: str):
         self.model = model
         self.client = OpenAI(api_key=key, timeout=35, max_retries=0)
@@ -99,41 +107,71 @@ class OpenAIProvider:
         }
 
 
-def configured_provider():
-    key, model = os.getenv("OPENAI_API_KEY"), os.getenv("CAREER_AGENT_MATCH_MODEL")
-    if not key and not model:
-        return None
-    if not key or not model:
-        raise ValueError("Configure both OPENAI_API_KEY and CAREER_AGENT_MATCH_MODEL")
-    return OpenAIProvider(key, model)
+def configured_ai(task="matching"):
+    key = os.getenv("OPENAI_API_KEY")
+    selection = configured_task_model(task)
+    if not key and not selection.model:
+        return None, None
+    if not key or not selection.model:
+        raise ValueError("Configure the OpenAI key and a model for the AI task")
+    budget = configured_budget(task, selection=selection)
+    return OpenAIProvider(key, selection.model), budget
 
 
-def configured_budget():
+def configured_budget(task="matching", *, selection=None):
+    selection = selection or configured_task_model(task)
+    daily_calls = os.getenv("CAREER_AGENT_AI_DAILY_CALLS")
+    concurrency = os.getenv("CAREER_AGENT_AI_CONCURRENCY")
+    try:
+        daily_calls = int(daily_calls) if daily_calls else None
+        concurrency = int(concurrency) if concurrency else None
+    except ValueError:
+        raise ValueError("Use integers for shared AI call and concurrency limits") from None
     return Budget(
         os.getenv("CAREER_AGENT_AI_MONTHLY_USD"),
-        os.getenv("CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION"),
-        os.getenv("CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION"),
+        selection.input_rate,
+        selection.output_rate,
         os.getenv("CAREER_AGENT_AI_DAILY_USD"),
+        daily_calls=daily_calls, task_limits=os.getenv("CAREER_AGENT_AI_TASK_LIMITS"),
+        concurrency=concurrency, model=selection.model,
     )
 
 
-def evaluate(findings, description, evidence):
+DIRECTIVE = re.compile(
+    r"^\s*(?:please\s+)?(?:ignore|disregard|override)\s+(?:all\s+|any\s+|the\s+)?"
+    r"(?:previous|prior|system|developer|above|earlier)\s+(?:instructions|prompts?|messages?)\b",
+    re.IGNORECASE,
+)
+
+
+def evaluate(findings, description, evidence, *, require_excerpts=False):
     allowed = {item["id"]: item.get("text", "") for item in evidence}
     scores = {"direct": 1, "transferable": 0.75, "partial": 0.4, "missing": 0, "unknown": 0}
     seen = set()
     mandatory = []
     cited = set()
     points = weight = 0
+    # Preserve verbatim matching, but exclude recognizable instruction lines as evidence
+    # of job requirements. This guard is deliberately narrow.
+    job_text = re.sub(r"(?m)^.*$", lambda line: "\0" if DIRECTIVE.match(line[0])
+                      else line[0], description)
     for requirement in findings.requirements:
-        if requirement.quote not in description or requirement.quote in seen:
+        if (not requirement.quote.strip() or requirement.quote not in job_text
+                or requirement.quote in seen):
             raise ValueError("Unverifiable or duplicate requirement quotation")
         seen.add(requirement.quote)
         refs = set(requirement.evidence_ids)
-        if not refs <= allowed.keys() or bool(refs) != (scores[requirement.level] > 0):
+        if (len(refs) != len(requirement.evidence_ids) or not refs <= allowed.keys()
+                or bool(refs) != (scores[requirement.level] > 0)):
             raise ValueError("Unsupported evidence reference")
+        quoted_refs = set()
         for excerpt in requirement.evidence_quotes:
-            if excerpt.evidence_id not in refs or excerpt.text not in allowed[excerpt.evidence_id]:
+            if (excerpt.evidence_id not in refs or not excerpt.text.strip()
+                    or excerpt.text not in allowed[excerpt.evidence_id]):
                 raise ValueError("Unverifiable evidence excerpt")
+            quoted_refs.add(excerpt.evidence_id)
+        if require_excerpts and quoted_refs != refs:
+            raise ValueError("Every cited fact needs a supporting evidence excerpt")
         cited.update(refs)
         if requirement.priority == "mandatory":
             mandatory.append(requirement.level)
@@ -197,13 +235,30 @@ def select_evidence(rows, description):
 
     def rank(item):
         row, heading, tokens = item
-        score = sum(weights[word] * (2 if word in heading else 1) for word in query & tokens)
+        score = sum(
+            weights[word] * (2 if word in heading else 1) for word in sorted(query & tokens)
+        )
         return -score, row.id
 
     ranked = sorted(inventory, key=rank)
-    chosen = ranked[:9]
+    chosen = []
+    uncovered = query.copy()
+    remaining = ranked.copy()
+    while remaining and len(chosen) < 9:
+        candidate = max(remaining, key=lambda item: sum(
+            weights[word] for word in sorted(item[2] & uncovered)
+        ))
+        if not candidate[2] & uncovered:
+            break
+        chosen.append(candidate)
+        remaining.remove(candidate)
+        uncovered.difference_update(candidate[2])
+    chosen.extend(remaining[:9 - len(chosen)])
     used_kinds = {row.kind for row, _, _ in chosen}
-    for item in ranked[9:]:
+    chosen_ids = {row.id for row, _, _ in chosen}
+    for item in ranked:
+        if item[0].id in chosen_ids:
+            continue
         if item[0].kind not in used_kinds:
             chosen.append(item)
             used_kinds.add(item[0].kind)
@@ -251,14 +306,19 @@ def synthetic_provider_smoke(provider, budget, engine):
         )
     if reservation is None:
         raise ValueError("The configured budget is too low for the smoke request")
-    findings, usage = provider.assess(description, evidence)
-    with transaction(engine) as conn:
-        actual = settle_request(conn, reservation, budget, usage)
-    result = evaluate(findings, description, evidence)
+    usage = None
+    try:
+        findings, usage = provider.assess(description, evidence)
+    finally:
+        with transaction(engine) as conn:
+            actual = settle_request(conn, reservation, budget, usage)
+    result = evaluate(findings, description, evidence,
+                      require_excerpts=getattr(provider, "requires_evidence_excerpts", False))
     if not result["requirements"]:
         raise ValueError("The smoke returned no verifiable requirements")
     return {
         "requirements": len(result["requirements"]), "eligibility": result["eligibility"],
+        "model": provider.model,
         "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
         "estimated_cost_micros": actual,
     }
@@ -284,7 +344,7 @@ def matches_preferences(profile, posting):
 
 
 def match_config_key(provider):
-    return sha256(f"match-v7:{provider.model}".encode()).hexdigest()
+    return sha256(f"match-v8:{provider.model}".encode()).hexdigest()
 
 
 def match_config_id(fixture_only):
@@ -319,9 +379,9 @@ def activate_match_config(engine, provider, fixture_only):
 
 def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budget | None = None,
                  *, fixture_only=False, concurrency_limit=1):
-    now = datetime.now(UTC)
     key = match_config_key(provider)
     with transaction(engine) as conn:
+        now = datetime.now(UTC)
         if active_match_config(conn, fixture_only) not in (None, key):
             return False
         source_scope = jobs.c.source == "fixture" if fixture_only else jobs.c.source != "fixture"
@@ -402,13 +462,16 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
         if budget:
             # Use serialized bytes plus schema/instructions headroom for a conservative estimate.
             size = len(json.dumps({"description": description, "evidence": evidence}).encode())
-            reservation = reserve_request(
-                conn, budget, "matching", now, budget.estimate(size + 4096, 3500),
-            )
+            try:
+                reservation = reserve_request(
+                    conn, budget, "matching", now, budget.estimate(size + 4096, 3500),
+                )
+            except ProviderBusy:
+                return False
             if reservation is None:
                 conn.execute(outbox.update().where(outbox.c.id == item.id).values(
                     status="retry", data={
-                        **data, "error": "Estimated AI budget exhausted",
+                        **data, "error": "AI spend or request limit reached",
                         "available": stamp(now + timedelta(hours=1)),
                     },
                 ))
@@ -423,7 +486,7 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
             }))
         data.update(
             attempt=attempt, tries=data.get("tries", 0) + 1,
-            available=stamp(now + timedelta(minutes=5)),
+            available=stamp(now + REQUEST_LEASE),
         )
         conn.execute(outbox.update().where(outbox.c.id == item.id).values(
             status="matching", data=data,
@@ -433,18 +496,23 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
     usage = None
     try:
         findings, usage = provider.assess(description, evidence)
-        result = evaluate(findings, description, evidence)
+        result = evaluate(findings, description, evidence,
+                          require_excerpts=getattr(provider, "requires_evidence_excerpts", False))
         result["preference_fit"] = preference_fit(preferences, job.data)
     except (OpenAIError, ValidationError, ValueError):
         error = "AI request failed or did not pass evidence validation"
 
     with transaction(engine) as conn:
-        if reservation is not None and usage is not None:
-            usage["estimated_cost_micros"] = settle_request(conn, reservation, budget, usage)
-        latest = conn.execute(select(outbox.c.data).where(outbox.c.id == item.id)).scalar_one()
-        if latest.get("attempt") != attempt or active_match_config(conn, fixture_only) not in (
-            None, key,
-        ):
+        if reservation is not None:
+            actual = settle_request(conn, reservation, budget, usage)
+            if usage is not None:
+                usage["estimated_cost_micros"] = actual
+        latest = conn.execute(select(outbox.c.data).where(
+            outbox.c.id == item.id,
+        )).scalar_one_or_none()
+        if not latest or latest.get("attempt") != attempt or active_match_config(
+            conn, fixture_only,
+        ) not in (None, key):
             return True
         current_job_version = conn.execute(select(jobs.c.version).where(
             jobs.c.id == job.id,

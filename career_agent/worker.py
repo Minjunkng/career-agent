@@ -19,12 +19,12 @@ from career_agent.isolated_browser import ORIGIN
 from career_agent.matching import (
     activate_match_config,
     analyze_once,
-    configured_budget,
-    configured_provider,
+    configured_ai,
     synthetic_provider_smoke,
 )
 from career_agent.notifications import configured_sender
 from career_agent.preparation import prepare_controlled_once
+from career_agent.privacy import prune_import_sources
 from career_agent.review import (
     claim_one,
     deliver_one,
@@ -74,11 +74,11 @@ def main():
         print(f"Submission paused; {count} restored applications require owner review.")
         return
     if args.paid_ai_smoke:
-        provider = configured_provider()
+        provider, budget = configured_ai("synthetic-smoke")
         if provider is None:
-            parser.error("Configure the OpenAI key, matching model and budget first")
+            parser.error("Configure the OpenAI key, model, token rates and budget first")
         print(json.dumps(synthetic_provider_smoke(
-            provider, configured_budget(), database(database_url()),
+            provider, budget, database(database_url()),
         )))
         return
     with (httpx.Client(timeout=15, follow_redirects=False, trust_env=False) as client,
@@ -105,12 +105,12 @@ def main():
             changed = seed_controlled_demo(engine, adapter, now_utc())
             print("Seeded the controlled demo." if changed else "Controlled demo already seeded.")
             return
-        provider = None
+        provider = budget = None
         if args.role in {"all", "analysis"}:
             if controlled:
                 provider = ControlledMatchProvider()
             elif settings.mode != "demo":
-                provider = configured_provider()
+                provider, budget = configured_ai()
         limit = 100 if controlled else (
             int(os.getenv("CAREER_AGENT_MATCH_DAILY_LIMIT", "0")) if provider else 0
         )
@@ -119,7 +119,6 @@ def main():
         concurrency = int(os.getenv("CAREER_AGENT_MATCH_CONCURRENCY", "1")) if provider else 1
         if provider and not 1 <= concurrency <= 10:
             raise ValueError("Set matching concurrency from 1 to 10")
-        budget = configured_budget() if provider and not controlled else None
         compiler = configured_compiler() if (
             (settings.mode != "demo" or controlled) and args.role in {"all", "materials"}
         ) else None
@@ -151,10 +150,11 @@ def main():
         }
         ai_limits = {
             "daily_matching_calls": limit, "matching_concurrency": concurrency,
-            "monthly_limit_micros": budget.monthly_micros,
-            "daily_limit_micros": budget.daily_micros,
+            "matching_model": budget.public_model(),
+            **budget.public_limits(),
         } if budget else None
         last_heartbeat = float("-inf")
+        last_retention_check = float("-inf")
         config_registered = False
         stopping = Event()
 
@@ -174,6 +174,9 @@ def main():
                     last_heartbeat = time.monotonic()
                 if review and not stopping.is_set():
                     worked |= review_once(engine, settings.mode, sender, adapter, browser)
+                    if time.monotonic() - last_retention_check >= 3600:
+                        prune_import_sources(engine, now_utc())
+                        last_retention_check = time.monotonic()
                 if (not stopping.is_set() and settings.mode != "demo"
                         and args.role in {"all", "discovery"}):
                     worked |= poll_once(engine, client)

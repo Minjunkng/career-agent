@@ -42,7 +42,7 @@ def test_custom_style_uses_bounded_directives_and_preserves_claims():
     profile = Profile(name="Synthetic Owner", resume_style_source=style)
     tex, expected = render_resume(profile, [{"text": "Created SQL reports."}])
     assert style in tex and expected[-1] == "Created SQL reports."
-    with pytest.raises(ValueError, match="paragraph spacing"):
+    with pytest.raises(ValueError, match="Unsupported template command"):
         Profile(name="Synthetic Owner", resume_style_source=r"\input{any-file}")
 
 

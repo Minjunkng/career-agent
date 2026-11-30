@@ -22,11 +22,33 @@ binds local ports to loopback. Remote access requires a private HTTPS setup.
 Matching uses exact posting quotations, valid verified evidence IDs, a
 deterministic requirement score and a separate mandatory eligibility result.
 It limits each input to 12,000 description characters and at most twelve
-selected evidence records. Daily call reservations and monthly estimated cost
-are written before network calls. When returned, provider token counts replace
-the estimated reservation. Failed or interrupted requests may retain a charge
-reservation because the provider can bill them. No live AI credential is
-shared with the frontend or discovery adapters.
+selected evidence records. Matching and explicit owner AI requests reserve
+shared and per-task UTC daily and monthly usage together under the workspace
+lock. Optional request and spend caps are evaluated before any counter is
+updated. The existing quota rows can represent both ledgers without a schema
+migration, and a reservation marks which counters must be settled. Provider
+token counts replace the estimated reservation once, on the original usage
+date. Failed or interrupted requests may retain a charge reservation because
+the provider can bill them. Historical shared usage remains in the shared
+ledger. Task totals begin when task accounting is installed. No live AI
+credential is shared with the frontend or discovery adapters.
+
+Each paid request acquires a uniquely keyed concurrency lease in the same
+transaction as its spend reservation. A shared workspace quota row stores
+the active keys and expiry times. Admission removes expired entries and
+honors the shared limit when configured. Worker and API callers release
+their own slot after a normal return or handled failure. An interrupted
+caller has five minutes from admission before its slot can be reused. Lease
+expiry and release are independent of usage settlement. A late response can
+settle its original spend without releasing a newer slot, and pending costs
+survive disconnection or workspace erasure.
+
+Each AI task resolves one model and pair of token rates together. An explicit
+task override takes precedence over the matching settings. The original
+model and decimal token rates are stored in a new financial reservation.
+Settlement uses those rates even across configuration changes. Reservations
+written by earlier releases use the calling process's rates, and existing
+aggregate usage stays in the shared and per-task ledgers.
 
 Résumé generation selects exact approved claims whose evidence was cited by
 the current match. The renderer escapes all claim and profile text and accepts

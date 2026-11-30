@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 
-from career_agent.browser import ControlledATS
+from career_agent.browser import ControlledATS, FormChallenge
 from career_agent.controlled_demo import SCREENING_ANSWER
 from career_agent.demo_portal import create_portal
 
@@ -51,6 +51,7 @@ def test_browser_prepares_two_pages_without_sending_application():
     playwright = pytest.importorskip("playwright.sync_api")
     visits = []
     redirect_contact = False
+    deny_contact = False
     pages = {
         "/contact": """<form data-controlled-ats method="post" action="/submit">
           <label>Name <input name="name" required></label>
@@ -60,8 +61,12 @@ def test_browser_prepares_two_pages_without_sending_application():
           <label>Résumé <input type="file" name="resume" required></label>
           <label>What skills do you have?
           <textarea name="skills" maxlength="30" required></textarea>
-          </label><label>Delivery preference <select name="preference" required
-            onchange="document.querySelector('#detail').hidden = this.value !== 'remote'">
+          </label><label id="old">Previous location
+          <input name="previous_location" required></label>
+          <label>Delivery preference <select name="preference" required
+            onchange="document.querySelector('#detail').hidden = this.value !== 'remote';
+              document.querySelector('#old').hidden = this.value === 'remote';
+              document.querySelector('textarea').maxLength = 40">
             <option value="">Choose</option><option value="remote">Remote</option>
           </select></label><label id="detail" hidden>Available date
             <input type="date" name="available_date" required></label>
@@ -72,6 +77,9 @@ def test_browser_prepares_two_pages_without_sending_application():
     class Portal(BaseHTTPRequestHandler):
         def do_GET(self):
             visits.append(self.path)
+            if self.path == "/contact" and deny_contact:
+                self.send_error(401)
+                return
             if self.path == "/contact" and redirect_contact:
                 self.send_response(302)
                 self.send_header("Location", "/unapproved")
@@ -105,18 +113,30 @@ def test_browser_prepares_two_pages_without_sending_application():
                 prepared = adapter.prepare(
                     browser, {"name": "Synthetic Owner", "email": "owner@example.invalid",
                               "skills": "Verified SQL.", "preference": "remote",
+                              "previous_location": "Synthetic office",
                               "available_date": "2026-11-30"}, pdf, digest,
                 )
                 assert prepared.fields["skills"] == "Verified SQL."
                 assert prepared.fields["email"] == "owner@example.invalid"
                 assert prepared.upload_fingerprint == digest
                 assert prepared.fields["available_date"] == "2026-11-30"
+                assert "previous_location" not in prepared.fields
+                skills = next(field for field in prepared.schema if field["name"] == "skills")
+                assert skills["max_length"] == 40
                 assert prepared.unresolved == ("attest",)
                 assert visits == ["/contact", "/documents"]
+                pages["/contact"] += '<div data-controlled-challenge>Verify your identity</div>'
+                with pytest.raises(FormChallenge):
+                    adapter.prepare(browser, {}, pdf, digest)
+                assert visits[-1] == "/contact" and len(visits) == 3
                 redirect_contact = True
                 with pytest.raises((ValueError, playwright.Error)):
                     adapter.prepare(browser, {}, pdf, digest)
-                assert visits == ["/contact", "/documents", "/contact"]
+                assert visits == ["/contact", "/documents", "/contact", "/contact"]
+                deny_contact = True
+                with pytest.raises(FormChallenge):
+                    adapter.prepare(browser, {}, pdf, digest)
+                assert visits[-1] == "/contact" and len(visits) == 5
                 browser.close()
         finally:
             server.shutdown()

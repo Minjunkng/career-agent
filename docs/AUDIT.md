@@ -1,5 +1,155 @@
 # Production completion audit
 
+## Acceptance scope revision
+
+Cover-letter generation is optional. Core acceptance now requires automatic
+local assessment of real jobs and qualifying résumé and answer preparation
+with external AI disabled. The current live discovery worker still waits
+for a configured provider before assessing those jobs. The controlled demo
+uses a fixture provider. ChatGPT plan usage is an optional, planned
+integration. The existing separately billed API mode retains its own
+verification and limits.
+
+## Per-task AI model routing and prices
+
+The installed OpenAI SDK sent a strict JSON Schema Responses request for
+the smoke task's selected model to a synthetic transport. A result reporting
+12 input and eight output tokens settled at 92 microdollars using the task's
+configured rates. The owner API exercised résumé import and drafting model
+overrides, and import admission rejected a spend limit the fallback rates
+would have allowed. Settlement used the original rates after a model and
+price change. The tests also covered malformed overrides and legacy fallback.
+The native suite passed 110 tests and the disposable PostgreSQL run passed
+86, including backup and restore. Live paid-provider verification remains open.
+
+## Shared paid AI concurrency
+
+Tests ran matching and authenticated AI import concurrently in both
+orders. With one shared slot, a blocked import returned 429 before a
+provider call, and blocked matching kept its queued attempt intact.
+Reopening the database preserved the slot through its five-minute lease.
+At expiry a new request could take the slot while the original cost
+remained reserved. Late settlement left the replacement slot intact.
+An unusable provider response released the application drafting slot and
+kept its cost reservation. The native suite passed 104 tests and the
+disposable PostgreSQL suite passed 59, including backup and restore.
+Verified calls used synthetic inputs.
+
+## Per-task paid AI limits and usage
+
+SQLite and disposable PostgreSQL exercised concurrent reservations against
+task and shared caps, UTC day and month resets, idempotent settlement, and
+settlement of an existing shared-only reservation. The authenticated import
+API returned 429 at its task cap before making a provider request. Compose
+configuration passed the same task settings to the API and analysis worker.
+Per-task accounting starts at rollout. Shared totals keep historical usage.
+The dashboard rendered the task breakdown in mobile Chrome. The native
+suite passed 100 tests. The PostgreSQL review and career-bank files passed 54
+tests, and the backup/restore case passed separately with client tools.
+Paid-provider verification remains open.
+
+## Optional AI-assisted résumé evidence selection
+
+Synthetic provider tests on SQLite and PostgreSQL exercised the owner API
+for local preview, explicit selection, budget exhaustion, invalid indices,
+in-progress duplicate requests and a workspace edit during extraction.
+Successful imports saved only selected local statements as drafts with
+exact source and model/schema provenance. Failed selections published
+no records. Live paid verification remains open.
+
+## Source-only clean Docker walkthrough
+
+A no-cache Compose build in a separate source-only directory used fresh
+PostgreSQL volumes and generated synthetic configuration. The empty demo
+passed owner sign-in, profile editing, structured import preview, draft
+verification and JSON export. A separate controlled demo loaded the fixed
+verified evidence, prepared the form and showed the 24-hour window and
+exact PDF. An unauthenticated artifact request returned 401. The authorized
+PDF matched the snapshot hash, and dashboard approval produced one
+confirmed synthetic receipt. API, web, browser and worker restarts
+preserved the verified evidence and the same receipt in the app and portal.
+This verifies the clean installation and repeatable walkthrough on the
+local Docker host. Acceptance by another operator remains open.
+
+## Imported LaTeX templates and offline cache
+
+The Docker spool acceptance initially failed for an allowed 12-point
+template because its size resource was absent from the offline cache.
+After rebuilding with all supported sizes prewarmed, two complete templates
+compiled and downloaded through the owner API with distinct section
+orders. Both one-page samples had selectable contact and evidence text,
+text origins within the expected margins, and visually intact layout.
+The unsupported package request left the latest and historical PDF bytes
+unchanged. The compiler rejected a benign incomplete document and
+processed the next request. Docker reported network mode none, read-only
+root, UID/GID 10001, and all capabilities dropped.
+
+## Matching recall and evidence validation
+
+Three synthetic retrieval cases exercise aliases, a passage late in a
+long record, and a repeated-skill evidence bank. All four labeled
+supporting passages appeared in the bounded context. Tests rejected
+duplicate references, missing, blank, fabricated and misattributed
+excerpts, and a requirement quote that appeared only inside a recognizable
+instruction line. A strict provider fixture exercised the worker failure
+path, leaving its assessment and artifact stores empty. The fixtures
+measure those cases and the configured validation rules.
+
+## Owner-approved controlled field mappings
+
+The controlled fixture changed a known question into an ambiguous technical
+label. Both browser paths required the authenticated owner to bind an
+eligible verified answer. A stale answer revision and a contact-field
+mapping were rejected. A changed field limit invalidated the approved
+binding. After the owner approved the new mapping, fresh preparation
+froze its evidence and the synthetic portal recorded one timed receipt.
+
+## Structured résumé evidence drafts
+
+Structured text extraction, PDF column order, bounded LaTeX and inline
+batch correction passed synthetic checks. A preview writes neither a
+record nor a batch. Stored claims retain exact source segments and group
+headings. The owner can correct an extracted draft with a revision check,
+and an invalid date correction fails atomically. Mobile Chrome exercised a
+grouped preview, stored the text as drafts, and verified a corrected draft
+while keeping the source unchanged. The grouped workflow also passed on
+disposable PostgreSQL.
+
+## Workspace retention and owner-confirmed deletion
+
+SQLite and disposable PostgreSQL verified retention eligibility, revision
+and confirmation checks, rejection while a submission or notification is
+active, and erasure of active records and their derived copies. A matching
+request already in flight settled synthetic usage without recreating the
+workspace. Mobile Chrome verified typed confirmation and a blank workspace
+after sign-in. In a fresh Docker demo the review worker removed one old
+reviewed import while preserving the pending import and both structured
+records. The authenticated reset then deleted the synthetic workspace.
+
+## Queue recovery under load
+
+On local Docker with PostgreSQL, the first drill loaded 1,000 matching
+tasks and 1,000 notices. After interrupting the database, readiness
+recovered in 1.0 seconds and approval confirmed in 2.1 seconds. The
+stronger repeat loaded 2,000 of each, made the synthetic review reminder due
+after the other notices, and kept PostgreSQL stopped for six seconds after
+readiness returned 503. Readiness recovered in 0.9 seconds. The original
+deadline and snapshot survived, the due reminder progressed, and one
+controlled receipt arrived 4.1 seconds after approval. The queues still
+contained 1,995 matching tasks and 1,949 notices.
+
+## Controlled form drift and challenge handling
+
+Direct Chromium and the isolated broker exercised a controlled form change
+at the old deadline, blocked the expired package before a send, and recorded
+an authentication hold with no deadline. After the fixture cleared the
+challenge, preparation froze the changed field schema and the owner API
+reported the changed field. The worker recorded one receipt at the new
+24-hour deadline using a controlled clock. A separate browser fixture checks
+newly visible fields, hidden fields, changed limits, and access denial.
+Both browser review scenarios passed on PostgreSQL. A fresh Compose project
+using the isolated compiler and browser also recorded a synthetic receipt.
+
 ## Evidence-grounded AI drafts
 
 The owner API exercises a production OpenAI structured-output path through
@@ -175,24 +325,24 @@ passed 16 tests with Chrome and the prewarmed Tectonic cache enabled.
 | --- | --- | --- |
 | A01 | INTEGRATION_VERIFIED | CI on the audited commit passed locked install, lint, frontend build, and type check from a checkout. An independent installation following the owner-facing instructions remains under A36. |
 | A02 | INTEGRATION_VERIFIED | Native PostgreSQL 17.12 ran fresh schema migrations, populated upgrades from 0006 to 0007 and 0007 to 0008, concurrent claims, and backup/restore. Current CI passed PostgreSQL review tests and Compose boot. |
-| A03 | PARTIAL | Grouped import with original headings, duplicate suggestions, mobile review, and persistence verified. Full second-owner onboarding remains open. |
+| A03 | PARTIAL | Structured text, PDF and LaTeX drafts preserve original lines and headings. Mobile batch correction and verification passed, and logged-in onboarding for a second operator remains open. |
 | A04 | PARTIAL | Job, profile and matching configuration changes hold current review. Policy revisions prevent a stale send. Broader evidence and form edit cases remain. |
 | A05 | LIVE_READ_VERIFIED (historical) | Source counts and exact scope in [source support](SOURCE_SUPPORT.md). Live reads were not repeated this session. |
 | A06 | FIXTURE_VERIFIED | Discovery recurrence and lease recovery exercised in `tests/test_discovery.py`. |
 | A07 | PARTIAL | Approved recurring pages preserve board-only suggestions. Explicit opt-in enrolls recognized boards with a per-page cap and provenance. Live qualification of a generic source remains. |
 | A08 | FIXTURE_VERIFIED | Discovery groups equal vacancy keys. Application deduplication covers tracking URLs and employer requisitions, while distinct requisitions sharing a URL stay separate. |
 | A09 | PARTIAL | Dashboard readiness covers initial backfill, age, and unknown publication dates. Closed jobs stop material generation and preparation. Live preflight remains. |
-| A10 | PARTIAL | Alias-aware retrieval, rare-term weighting, and labeled scoring for direct, transferable, partial, missing, and unknown evidence tested. Broader recall evaluation remains. |
-| A11 | FIXTURE_VERIFIED | `tests/test_matching.py` rejects unsupported evidence and material rankings. Full injection/adversarial suite pending. |
-| A12 | BLOCKED | No authorized paid AI configuration for a scoped live smoke. |
-| A13 | PARTIAL | Matching and the paid smoke share daily and monthly reservations. PostgreSQL and SQLite cover concurrent claims, settlement, and day rollover. Additional structured provider tasks remain. |
+| A10 | PARTIAL | Coverage-aware retrieval passed all four labeled passages in the synthetic recall baseline. Broader recall evaluation remains. |
+| A11 | FIXTURE_VERIFIED | Strict validation rejects missing and fabricated excerpts, duplicate citations, unsupported rankings and quotations sourced only from a recognizable directive. Broader adversarial coverage remains. |
+| A12 | OPTIONAL — UNVERIFIED | The separately billed API smoke needs authorized credentials and budget when that mode is tested. |
+| A13 | OPTIONAL — PARTIAL | Separately billed AI uses shared slots, per-task prices and daily and monthly ceilings. Tests covered saturation, rollover, unknown usage and price changes. Per-model ceilings are optional. |
 | A14 | FIXTURE_VERIFIED | Current synthetic assessment automatically generates a native PDF and preserves history. |
-| A15 | PARTIAL | Native and spool outputs verified locally. Current CI built, booted, and compiled a synthetic PDF through the Compose materials profile. Representative rendered-page and layout acceptance remains. |
-| A16 | PARTIAL | Trusted template escapes values; limits and OS isolation configured. Template imports, hostile TeX and runtime isolation tests pending. |
-| A17 | PARTIAL | Validated résumé focus and extractive letter and screening drafts use complete verified statements. Strict SDK request, stale-evidence rejection and budget gating are verified locally. Live paid output and free-form rewriting remain open. |
+| A15 | INTEGRATION_VERIFIED | Docker compiled complete imported templates at 10 and 12 points. Selectable text, section order, page count, text origins and representative rendered pages passed. |
+| A16 | PARTIAL | The owner API rejected unsupported template commands and preserved PDF history. Docker reported a networkless, non-root, read-only compiler. Broader hostile-input coverage remains. |
+| A17 | PARTIAL | Résumé focus and screening drafts use verified statements. Core acceptance still needs the external-AI-disabled pipeline and controlled coverage for absent optional letters and required-letter holds. |
 | A18 | FIXTURE_VERIFIED | The worker prepares the two-page loopback form in Chrome with an exact PDF and approved scoped answer. Staging uses GET requests and a local browser upload. |
-| A19 | PARTIAL | Conditional date fields, allowlisted options, required declarations, invalid uploads, and redirect rejection tested. Broader authentication and challenge cases remain. |
-| A20 | FIXTURE_VERIFIED | Form drift and job closure block the send boundary; manual material versions remain immutable. |
+| A19 | PARTIAL | Conditional visibility and limits, declarations, access denial, one-time codes, and controlled challenge markers exercised. Provider-specific authentication and challenge acceptance remains. |
+| A20 | FIXTURE_VERIFIED | Direct Chrome and the isolated broker block changed forms at expiry. Re-preparation freezes the changed schema, preserves history and starts a fresh review window after notice. |
 | A21 | FIXTURE_VERIFIED | Delivery starts the clock; failed review notifications hold the application. |
 | A22 | FIXTURE_VERIFIED | Fake clock tests the exact boundary; Chrome and the loopback portal exercise the timed send. |
 | A23 | INTEGRATION_VERIFIED | Concurrent approval and two timeout claimers produce one active intent on SQLite and PostgreSQL. |
@@ -203,12 +353,14 @@ passed 16 tests with Chrome and the prewarmed Tectonic cache enabled.
 | A28 | PARTIAL | Closed and revoked-policy cases tested. Real ATS and requisition identity gates pending. |
 | A29 | PARTIAL | Notification retry, reminder priority, mobile review and actual Compose inbox probe passed. Configured SMTP verification remains. |
 | A30 | PARTIAL | Owner-only artifact and material previews, local-origin browser restrictions and escaped TeX. Full release security checks pending. |
-| A31 | PARTIAL | Local Compose readiness recovered after a PostgreSQL outage. Browser and worker restarts preserved the persisted deadline. Release-load queue saturation remains. |
+| A31 | INTEGRATION_VERIFIED | Compose recovered its PostgreSQL connection and preserved the review deadline with 2,000 matching tasks and 2,000 notices. A due synthetic reminder progressed and approval produced one receipt while both queues were still backlogged. |
 | A32 | INTEGRATION_VERIFIED | Actual pg_dump and pg_restore preserved a confirmed receipt. Freezing the restored queue prevented replay. |
 | A33 | IN_PROGRESS | Clean Compose installation passed the controlled approval-to-receipt path. The separate 24-hour controlled run retained its deadline after restart and awaits its receipt. Release acceptance with live provider scope is pending. |
 | A34 | BLOCKED | No permitted real applicant-side preparation target established. |
 | A35 | BLOCKED | No sanctioned live submission target and authorization. |
-| A36 | PARTIAL | Public GitHub `main` matches the MIT-licensed local commit. Independent operator acceptance, release privacy review, and authorization for a formal release remain. |
+| A36 | PARTIAL | A source-only no-cache Compose build passed onboarding and dashboard approval through one receipt in separate fresh demo projects. Acceptance by another operator and formal release approval remain open. |
+| A37 | OPEN | Live discovery queues real jobs with external AI off. Local matching and automatic downstream material generation with no provider still need implementation and acceptance. |
+| A38 | OPTIONAL — OPEN | The official ChatGPT plan-usage connection, account consent and allowance handling remain unimplemented. Verify eligibility and scoped usage before claiming support. |
 
 Historical live checks apply only to public discovery. No paid AI call or live
 application action ran in this session.

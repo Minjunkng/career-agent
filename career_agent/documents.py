@@ -427,12 +427,12 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int, *, fixture_o
     with transaction(engine) as conn:
         row = conn.execute(select(artifacts).where(
             artifacts.c.id == current_id,
-        )).mappings().one()
+        )).mappings().first()
+        if not row or row.data.get("lease") != lease:
+            return True
         current_job = conn.execute(select(jobs).where(
             jobs.c.id == match.job_id,
         )).mappings().one()
-        if row.data.get("lease") != lease:
-            return True
         if (owner.revision != profile_row(conn).revision
                 or current_job.version != match.job_version or not current_job.data["open"]
                 or active_match_config(conn, fixture_only) not in (None, match.config_key)):

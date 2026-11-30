@@ -2,7 +2,8 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import ApplicationReview from "./application-review";
-import ImportReview from "./import-review";
+import ImportReview, { type ImportSource } from "./import-review";
+import WorkspacePrivacy from "./workspace-privacy";
 
 const kinds = ["experience", "education", "project", "skill", "accomplishment", "bullet", "answer"];
 type Profile = {
@@ -44,7 +45,9 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   return <label className="block text-sm font-medium">{label}{children}</label>;
 }
 
-export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
+export default function CareerBank({ canDiscover, canUseAIImports }: {
+  canDiscover: boolean; canUseAIImports: boolean;
+}) {
   const [token, setToken] = useState("");
   const [bank, setBank] = useState<Bank | null>(null);
   const [editing, setEditing] = useState<RecordView | null>(null);
@@ -58,8 +61,9 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
   const [offset, setOffset] = useState(0);
   const [assessment, setAssessment] = useState<{ id: string; result: AssessmentView } | null>(null);
   const [importFormat, setImportFormat] = useState("text");
-  const [pdfPreview, setPdfPreview] = useState<{
-    record: Fact; source: { page: number; column?: number; line: number };
+  const [extraction, setExtraction] = useState("structured");
+  const [importPreview, setImportPreview] = useState<{
+    record: Fact; source: ImportSource;
   }[] | null>(null);
   const [resume, setResume] = useState<{ id: string; pdf: string; tex: string } | null>(null);
 
@@ -203,7 +207,11 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     }, "Draft saved. Review it before verifying.");
   }
 
-  async function pdfImportData(values: FormData) {
+  async function resumeImportData(values: FormData) {
+    const extraction = values.get("extraction");
+    if (importFormat !== "pdf") {
+      return { text: String(values.get("content")), extraction };
+    }
     const file = values.get("pdf");
     if (!(file instanceof File) || !file.size || file.size > 2_000_000) {
       throw new Error("Select a PDF smaller than 2 MB.");
@@ -214,7 +222,7 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
       reader.onerror = () => reject(new Error("Could not read the PDF."));
       reader.readAsDataURL(file);
     });
-    return { encoded, reading_order: values.get("reading_order") };
+    return { encoded, reading_order: values.get("reading_order"), extraction };
   }
 
   function importFacts(event: FormEvent<HTMLFormElement>) {
@@ -223,10 +231,7 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     const values = new FormData(form);
     const content = String(values.get("content"));
     void run(async () => {
-      if (importFormat === "pdf") {
-        await request("imports/resume-pdf", "POST", await pdfImportData(values));
-        setPdfPreview(null);
-      } else if (importFormat === "json") {
+      if (importFormat === "json") {
         const parsed = JSON.parse(content);
         const input = (Array.isArray(parsed) ? parsed : parsed.records) as RecordView[];
         const sourceIds = input.map((row) => row.id ?? null);
@@ -241,9 +246,10 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
           ...(values.has("restore_profile") ? { profile: parsed.profile, profile_revision: bank?.revision } : {}),
         });
       } else {
-        await request(importFormat === "latex" ? "imports/resume-latex" : "imports/resume-text",
-          "POST", { text: content });
+        await request("imports/resume-" + importFormat, "POST", await resumeImportData(values));
       }
+      setImportPreview(null);
+      setExtraction("structured");
       form.reset();
       await load();
     }, "Imported as drafts.");
@@ -257,6 +263,12 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     link.download = "career-bank.private.json";
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function clearSession() {
+    setToken(""); setBank(null); setEditing(null); setError(""); setNotice("");
+    setSources([]); setBoardSuggestions([]); setJobs([]); setOffset(0);
+    setAssessment(null); setResume(null); setImportPreview(null);
   }
 
   const fact = editing;
@@ -279,17 +291,16 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
             {" · "}{sources.filter((source) => source.config.enabled).length} enabled</li>}
           <li><a href="#application-review" className="underline">Review settings and worker health</a></li>
           <li><a href="#ai-setup" className="underline">Check AI connection and budget</a></li>
+          <li><a href="#workspace-privacy" className="underline">Manage workspace privacy</a></li>
         </ul>
       </nav>
       <div className="mb-4 flex gap-4">
         <button type="button" className="underline" onClick={exportBank}>Export private JSON</button>
-        <button type="button" className="underline" disabled={busy} onClick={() => {
-          setToken(""); setBank(null); setEditing(null); setError(""); setNotice("");
-          setSources([]); setBoardSuggestions([]); setJobs([]); setOffset(0);
-          setAssessment(null); setResume(null); setPdfPreview(null);
-        }}>Sign out</button>
+        <button type="button" className="underline" disabled={busy} onClick={clearSession}>Sign out</button>
       </div>
-      <ApplicationReview request={request} token={token.trim()} timezone={bank.profile.timezone} />
+      <ApplicationReview request={request} token={token.trim()} timezone={bank.profile.timezone}
+        verifiedAnswers={bank.records.filter((row) => row.kind === "answer" && row.state === "verified")} />
+      <WorkspacePrivacy request={request} run={run} busy={busy} onErased={clearSession} />
       <form id="owner-profile" key={bank.revision} className={panel} onSubmit={saveProfile}>
         <h2 className="mb-3 text-xl font-semibold">Profile and job preferences</h2>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -357,7 +368,7 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
       <form id="career-import" className={panel} onSubmit={importFacts}>
         <h2 className="mb-3 text-xl font-semibold">Import résumé or records</h2>
         <Field label="Format"><select className={field} value={importFormat} disabled={busy}
-          onChange={(event) => { setImportFormat(event.target.value); setPdfPreview(null); }}>
+          onChange={(event) => { setImportFormat(event.target.value); setImportPreview(null); }}>
           <option value="text">Résumé text</option><option value="pdf">Résumé PDF</option>
           <option value="json">Structured JSON</option>
           <option value="latex">LaTeX text</option>
@@ -365,36 +376,58 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
         {importFormat === "json" && <label className="mt-3 flex items-center gap-2">
           <input type="checkbox" name="restore_profile" /> Replace profile settings from this export
         </label>}
+        {importFormat !== "json" && <Field label="Extraction style">
+          <select className={field} name="extraction" disabled={busy} value={extraction}
+            onChange={(event) => { setExtraction(event.target.value); setImportPreview(null); }}>
+            <option value="structured">Group recognized career sections</option>
+            <option value="lines">Extract one draft per line</option>
+            {canUseAIImports && <option value="ai">Select career evidence with AI</option>}
+          </select>
+        </Field>}
+        {importFormat !== "json" && extraction === "ai" && <p className="mt-2 text-sm">
+          The preview runs locally. AI import sends candidate résumé statements to the configured
+          provider, uses your AI budget, and saves selected statements as drafts.
+        </p>}
         <div className="mt-3">{importFormat === "pdf"
           ? <fieldset className="space-y-3" disabled={busy}>
             <Field label="Résumé PDF"><input className={field} type="file" name="pdf" accept=".pdf"
-              required onChange={() => setPdfPreview(null)} /></Field>
+              required onChange={() => setImportPreview(null)} /></Field>
             <Field label="Reading order"><select className={field} name="reading_order"
-              onChange={() => setPdfPreview(null)}>
+              onChange={() => setImportPreview(null)}>
               <option value="document">Document order</option>
               <option value="visual">Visual rows</option>
               <option value="columns">Two columns, left first</option>
             </select></Field>
-            <button type="button" className="underline" onClick={(event) => {
-              const form = event.currentTarget.form;
-              if (!form?.reportValidity()) return;
-              const values = new FormData(form);
-              void run(async () => {
-                setPdfPreview(null);
-                setPdfPreview(await request("imports/resume-pdf/preview", "POST", await pdfImportData(values)));
-              });
-            }}>Preview PDF extraction</button>
-            {pdfPreview && <ol className="divide-y max-h-80 overflow-auto">
-              {pdfPreview.map(({ record, source }, index) => <li key={index} className="py-2">
-                <small>Page {source.page}{source.column && " · column " + source.column}
-                  {" · line "}{source.line}{" · "}{record.kind}</small>
-                <p className="whitespace-pre-wrap break-words">{record.text}</p>
-              </li>)}
-            </ol>}
           </fieldset>
-          : <Field label="Paste content"><textarea className={field} name="content" required rows={4} /></Field>}
+          : <Field label="Paste content"><textarea className={field} name="content" required rows={4}
+            disabled={busy} onChange={() => setImportPreview(null)} /></Field>}
         </div>
-        <button className={button + " mt-3"} disabled={busy}>Import drafts</button>
+        {importFormat !== "json" && <button type="button" className="mt-3 mr-3 underline" disabled={busy}
+          onClick={(event) => {
+            const form = event.currentTarget.form;
+            if (!form?.reportValidity()) return;
+            const values = new FormData(form);
+            void run(async () => {
+              setImportPreview(null);
+              setImportPreview(await request("imports/resume-" + importFormat + "/preview",
+                "POST", await resumeImportData(values)));
+            });
+          }}>{extraction === "ai" ? "Preview local extraction" :
+            importFormat === "pdf" ? "Preview PDF extraction" : "Preview extraction"}</button>}
+        {importPreview && <ol className="mt-3 divide-y max-h-80 overflow-auto">
+          {importPreview.map(({ record, source }, index) => <li key={index} className="py-2">
+            <small>{record.title} · {record.kind}{source.page && " · page " + source.page}
+              {source.column && " · column " + source.column}{" · line "}{source.line}</small>
+            {record.organization && <p className="text-sm">{record.organization} {
+              [record.started_on, record.ended_on].filter(Boolean).join(" to ")
+            }</p>}
+            <p className="whitespace-pre-wrap break-words">{record.text}</p>
+            {source.warnings?.map((warning) => <p className="text-sm" key={warning}>{warning}</p>)}
+          </li>)}
+        </ol>}
+        <button className={button + " mt-3"} disabled={busy}>
+          {importFormat !== "json" && extraction === "ai" ? "Extract drafts with AI" : "Import drafts"}
+        </button>
       </form>
       <ImportReview request={request} onSaved={load} />
       <section className={panel} aria-labelledby="records-heading">

@@ -12,7 +12,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from career_agent.browser import ControlledATS
+from career_agent.browser import ControlledATS, FormChallenge
 from career_agent.browser_broker import field_key
 from career_agent.demo_portal import create_portal
 
@@ -66,6 +66,8 @@ def create_broker(adapter, browser_channel=None):
                     ), package.pdf_hash, answer=answer)
                 finally:
                     browser.close()
+        except FormChallenge:
+            raise HTTPException(409, "Controlled portal requires owner interaction") from None
         except ValueError:
             raise HTTPException(422, "Invalid controlled form or upload") from None
         finally:

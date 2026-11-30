@@ -4,7 +4,7 @@ import json
 from base64 import b64encode
 from dataclasses import asdict
 
-from career_agent.browser import ControlledATS, Field, PreparedForm
+from career_agent.browser import ControlledATS, Field, FormChallenge, PreparedForm
 
 
 def field_key(field):
@@ -18,6 +18,8 @@ class IsolatedATS(ControlledATS):
 
     def request(self, route, body):
         response = self.client.post(route, json=body)
+        if route == "/prepare" and response.status_code == 409:
+            raise FormChallenge("The controlled portal requires owner interaction")
         if response.status_code == 422:
             raise ValueError("The isolated browser rejected the controlled package")
         response.raise_for_status()
@@ -29,7 +31,11 @@ class IsolatedATS(ControlledATS):
         body = {"fields": values, "pdf": b64encode(pdf).decode(), "pdf_hash": expected_pdf_hash}
         for _ in range(4):
             result = self.request("/prepare", {**body, "answers": planned})
-            form = PreparedForm(**result["form"])
+            payload = result["form"]
+            form = PreparedForm(**{
+                **payload, "unresolved": tuple(payload["unresolved"]),
+                "schema": tuple(payload.get("schema", ())),
+            })
             if not form.unresolved or not answer:
                 return form
             for raw in result["questions"]:

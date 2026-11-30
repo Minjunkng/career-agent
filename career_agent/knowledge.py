@@ -1,7 +1,7 @@
 import re
 from base64 import b64decode
 from binascii import Error as Base64Error
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
 from typing import Annotated, Literal
@@ -10,7 +10,14 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    model_validator,
+)
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from sqlalchemy import (
@@ -26,7 +33,7 @@ from sqlalchemy import (
     select,
 )
 
-from career_agent.resume_import import pdf_segments
+from career_agent.resume_import import extracted_claims, pdf_segments
 from career_agent.storage import database, database_url, jobs, metadata, outbox, transaction
 
 profiles = Table(
@@ -119,7 +126,14 @@ def resume_style(source):
                 result[key] = int(match[1])
                 break
         else:
-            raise ValueError("Use an article font size or a paragraph spacing between 0 and 8pt")
+            if line.startswith(r"\documentclass"):
+                raise ValueError("Choose article with a 10pt, 11pt, or 12pt font size")
+            if line.startswith(r"\setlength"):
+                raise ValueError("Only paragraph spacing between 0 and 8pt is supported")
+            raise ValueError(
+                "Unsupported template command. Use the article class, paragraph spacing, "
+                "and standard résumé section placeholders"
+            )
     return result
 
 
@@ -209,19 +223,42 @@ class Import(BaseModel):
         return self
 
 
-class ResumeText(BaseModel):
+class ResumeExtraction(BaseModel):
+    extraction: Literal["lines", "structured", "ai"] = "lines"
+
+
+class ResumeText(ResumeExtraction):
     text: Annotated[str, StringConstraints(min_length=1, max_length=80000)]
 
 
-class ResumePDF(BaseModel):
+class ResumePDF(ResumeExtraction):
     encoded: str = Field(min_length=1, max_length=2_800_000)
     reading_order: Literal["document", "visual", "columns"] = "document"
+
+
+class DraftCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Label
+    text: Body
+    organization: Label | None = None
+    started_on: date | None = None
+    ended_on: date | None = None
 
 
 class ImportDecision(BaseModel):
     record_id: UUID
     revision: int = Field(ge=1)
-    action: Literal["verify", "retire"]
+    action: Literal["verify", "retire", "edit"]
+    correction: DraftCorrection | None = None
+
+    @model_validator(mode="after")
+    def validate_correction(self):
+        if self.action == "edit" and self.correction is None:
+            raise ValueError("Provide a correction to save draft edits")
+        if self.action == "retire" and self.correction is not None:
+            raise ValueError("A rejected draft cannot be edited")
+        return self
 
 
 class BatchReview(BaseModel):
@@ -297,11 +334,17 @@ def invalidate_dependents(connection, evidence_id):
             )
 
 
-def apply_decision(conn, record_id, revision, action, *, notify=True):
+def apply_decision(conn, record_id, revision, action, *, notify=True, correction=None):
     row = record_row(conn, record_id)
     if row.revision != revision or row.state == "retired":
         raise HTTPException(409, "Career record has changed or is retired")
-    fact = Fact.model_validate(row.data)
+    try:
+        fact = Fact.model_validate({**row.data, **(correction.model_dump() if correction else {})})
+    except ValidationError:
+        raise HTTPException(422, "Correct the draft fields and date range before saving") from None
+    if action == "edit":
+        return save_fact(conn, fact, row.id, revision + 1, "draft", notify=notify,
+                         allow_duplicate_draft=True)
     if action == "verify":
         if row.state != "draft":
             raise HTTPException(409, "Only drafts can be verified")
@@ -319,13 +362,17 @@ def apply_decision(conn, record_id, revision, action, *, notify=True):
     return save_fact(conn, fact, row.id, revision + 1, state, notify=notify)
 
 
-def save_import(conn, format, source_hash, entries, *, source_ids=None):
+def ensure_new_import(conn, format, source_hash):
     known = conn.execute(select(import_batches.c.id).where(
         import_batches.c.profile_id == 1, import_batches.c.format == format,
         import_batches.c.source_hash == source_hash,
     )).scalar_one_or_none()
     if known:
         raise HTTPException(409, "This source was already imported")
+
+
+def save_import(conn, format, source_hash, entries, *, source_ids=None):
+    ensure_new_import(conn, format, source_hash)
     batch_id = str(uuid4())
     conn.execute(import_batches.insert().values(
         id=batch_id, profile_id=1, source_hash=source_hash, format=format,
@@ -354,9 +401,10 @@ def save_import(conn, format, source_hash, entries, *, source_ids=None):
 
 IMPORT_SECTIONS = {
     "experience": "experience", "work experience": "experience", "employment": "experience",
-    "professional experience": "experience", "education": "education", "projects": "project",
+    "professional experience": "experience", "employment history": "experience",
+    "education": "education", "projects": "project",
     "skills": "skill", "technical skills": "skill", "certifications": "accomplishment",
-    "awards": "accomplishment",
+    "awards": "accomplishment", "selected projects": "project", "achievements": "accomplishment",
 }
 
 
@@ -375,6 +423,7 @@ def latex_segments(source):
         line = re.split(r"(?<!\\)%", original, maxsplit=1)[0].strip()
         if not line or re.fullmatch(r"\\(?:begin|end)\{(?:itemize|enumerate)\}", line):
             continue
+        bullet = bool(re.match(r"\\item\b", line))
         line = re.sub(r"\\(?:noindent|par|smallskip|item)(?![A-Za-z])", "", line).strip()
         line = re.sub(r"\\(?:section\*?|textbf|emph)\{([^{}]*)\}", r"\1", line)
         line = re.sub(r"^\{\\LARGE\\bfseries (.*)\}$", r"\1", line)
@@ -383,7 +432,8 @@ def latex_segments(source):
             raise HTTPException(422, f"Unsupported LaTeX syntax on line {index + 1}")
         text = re.sub(r"\\([%&#_{}$])", r"\1", line)
         if text:
-            yield {"page": None, "line": index + 1, "text": text, "latex_source": original}
+            yield {"page": None, "line": index + 1, "text": text, "latex_source": original,
+                   **({"bullet": True} if bullet else {})}
 
 
 def import_resume_entries(segments, provenance):
@@ -443,7 +493,7 @@ def import_suggestions(rows, known):
                                for old in matches[:3]]}
 
 
-def knowledge_router(owner):
+def knowledge_router(owner, *, ai_extract=None):
     router = APIRouter(prefix="/api", dependencies=[Depends(owner)])
 
     @router.get("/profile")
@@ -553,6 +603,7 @@ def knowledge_router(owner):
             ))
             result = {str(item.record_id): apply_decision(
                 conn, item.record_id, item.revision, item.action, notify=False,
+                correction=item.correction,
             ) for item in ordered}
             bump_profile(conn)
             requeue_matches(conn)
@@ -579,38 +630,101 @@ def knowledge_router(owner):
                 source_ids=payload.source_ids,
             )
 
-    def resume_entries(segments, provenance):
+    def resume_entries(segments, provenance, extraction):
         if len(segments) > 200 or any(
             len(segment["text"]) > 16000 for segment in segments
         ):
             raise HTTPException(422, "Split the résumé into smaller batches")
         if not segments:
             raise HTTPException(422, "No selectable résumé text was found")
-        entries = import_resume_entries(segments, provenance)
+        claims = extracted_claims(segments, IMPORT_SECTIONS) if extraction != "lines" else None
+        if claims is None:
+            entries = import_resume_entries(segments, provenance)
+        else:
+            try:
+                entries = [
+                    (Fact(**claim, provenance=provenance), source) for claim, source in claims
+                ]
+            except ValidationError:
+                raise HTTPException(422, "Split grouped evidence into smaller sections") from None
         if not entries:
             raise HTTPException(422, "No career records were found below the section headings")
         return entries
 
-    @router.post("/imports/resume-text", status_code=201)
-    def import_resume(payload: ResumeText):
+    def text_entries(payload: ResumeText):
         segments = [
             {"page": None, "line": number, "text": line}
             for number, line in enumerate(payload.text.splitlines(), 1) if line.strip()
         ]
-        entries = resume_entries(segments, "Owner-imported résumé text")
-        with transaction(database(database_url())) as conn:
-            return save_import(conn, "text", sha256(payload.text.encode()).hexdigest(), entries)
+        return resume_entries(segments, "Owner-imported résumé text", payload.extraction)
+
+    def preview(entries):
+        return [{"record": fact, "source": source} for fact, source in entries]
+
+    def store_resume(format, source_hash, entries, extraction):
+        engine = database(database_url())
+        if extraction == "ai":
+            if ai_extract is None:
+                raise HTTPException(503, "AI import is disabled for this installation")
+            task_id = f"ai-import:{format}:{source_hash}"
+            lease = str(uuid4())
+            with transaction(engine) as conn:
+                ensure_new_import(conn, format, source_hash)
+                revision = profile_row(conn).revision
+                now = datetime.now(UTC)
+                current = conn.execute(select(outbox.c.data).where(
+                    outbox.c.id == task_id,
+                )).scalar_one_or_none()
+                if current:
+                    if datetime.fromisoformat(current["expires_at"]) > now:
+                        raise HTTPException(409, "This source is already being extracted")
+                    conn.execute(outbox.delete().where(outbox.c.id == task_id))
+                conn.execute(outbox.insert().values(id=task_id, status="extracting", data={
+                    "lease": lease, "expires_at": (now + timedelta(minutes=1)).isoformat(),
+                }))
+            try:
+                entries = ai_extract(engine, entries)
+                with transaction(engine) as conn:
+                    current_lease = conn.execute(select(outbox.c.data["lease"].as_string()).where(
+                        outbox.c.id == task_id,
+                    )).scalar_one_or_none()
+                    if profile_row(conn).revision != revision or current_lease != lease:
+                        raise HTTPException(
+                            409, "Workspace changed during extraction. Review and retry.",
+                        )
+                    return save_import(conn, format, source_hash, entries)
+            finally:
+                with transaction(engine) as conn:
+                    conn.execute(outbox.delete().where(
+                        outbox.c.id == task_id, outbox.c.data["lease"].as_string() == lease,
+                    ))
+        with transaction(engine) as conn:
+            return save_import(conn, format, source_hash, entries)
+
+    @router.post("/imports/resume-text/preview")
+    def preview_resume_text(payload: ResumeText):
+        return preview(text_entries(payload))
+
+    @router.post("/imports/resume-text", status_code=201)
+    def import_resume(payload: ResumeText):
+        entries = text_entries(payload)
+        return store_resume("text", sha256(payload.text.encode()).hexdigest(),
+                            entries, payload.extraction)
+
+    def latex_entries(payload: ResumeText):
+        return resume_entries(
+            list(latex_segments(payload.text)), "Owner-imported LaTeX text", payload.extraction,
+        )
+
+    @router.post("/imports/resume-latex/preview")
+    def preview_resume_latex(payload: ResumeText):
+        return preview(latex_entries(payload))
 
     @router.post("/imports/resume-latex", status_code=201)
     def import_latex(payload: ResumeText):
-        segments = list(latex_segments(payload.text))
-        if len(segments) > 200 or any(len(item["text"]) > 16000 for item in segments):
-            raise HTTPException(422, "Import between 1 and 200 bounded LaTeX text records")
-        entries = import_resume_entries(segments, "Owner-imported LaTeX text")
-        if not entries:
-            raise HTTPException(422, "No career records were found in the LaTeX document")
-        with transaction(database(database_url())) as conn:
-            return save_import(conn, "latex", sha256(payload.text.encode()).hexdigest(), entries)
+        entries = latex_entries(payload)
+        return store_resume("latex", sha256(payload.text.encode()).hexdigest(),
+                            entries, payload.extraction)
 
     def read_pdf(payload):
         try:
@@ -630,17 +744,18 @@ def knowledge_router(owner):
             segments = pdf_segments(pages, columns=payload.reading_order == "columns")
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
-        return sha256(content).hexdigest(), resume_entries(segments, "Owner-imported résumé PDF")
+        return sha256(content).hexdigest(), resume_entries(
+            segments, "Owner-imported résumé PDF", payload.extraction,
+        )
 
     @router.post("/imports/resume-pdf/preview")
     def preview_pdf(payload: ResumePDF):
         _, entries = read_pdf(payload)
-        return [{"record": fact, "source": source} for fact, source in entries]
+        return preview(entries)
 
     @router.post("/imports/resume-pdf", status_code=201)
     def import_pdf(payload: ResumePDF):
         source_hash, entries = read_pdf(payload)
-        with transaction(database(database_url())) as conn:
-            return save_import(conn, "pdf", source_hash, entries)
+        return store_resume("pdf", source_hash, entries, payload.extraction)
 
     return router

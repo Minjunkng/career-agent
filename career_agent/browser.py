@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import asdict, dataclass
+from dataclasses import field as dataclass_field
 from datetime import date
 from hashlib import sha256
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ class Field:
     max_length: int | None
     options: list[str]
     accept: str
+    constraints: dict[str, str] = dataclass_field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,49 @@ class PreparedForm:
     fields: dict[str, str]
     upload_fingerprint: str
     unresolved: tuple[str, ...]
+    schema: tuple[dict, ...] = ()
+
+
+class FormChallenge(ValueError):
+    """The controlled portal requires owner interaction before preparation."""
+
+
+def form_controls(form):
+    controls = form.locator("input, textarea, select")
+    if controls.count() > 40:
+        raise ValueError("Too many form fields")
+    result = {}
+    for control in controls.all():
+        if not control.is_visible() or not control.is_enabled():
+            continue
+        field = Field(**control.evaluate("""el => ({
+            name: el.name,
+            label: Array.from(el.labels ?? [], l => l.innerText).join(' '),
+            kind: el.type, required: el.required,
+            max_length: el.maxLength >= 0 ? el.maxLength : null,
+            options: Array.from(el.options ?? [])
+                .filter(o => !o.disabled && !o.parentElement?.disabled)
+                .map(o => o.value),
+            accept: el.accept ?? '',
+            constraints: Object.fromEntries(['min', 'max', 'step', 'pattern', 'minlength',
+                'multiple', 'autocomplete'].filter(k => el.hasAttribute(k))
+                .map(k => [k, el.getAttribute(k)]))
+        })"""))
+        if field.kind == "password" or field.constraints.get("autocomplete") == "one-time-code":
+            raise FormChallenge("Authentication is required")
+        if not field.name or field.name in result:
+            raise ValueError("Invalid or duplicate form field")
+        result[field.name] = (field, control)
+    return result
+
+
+def upload_hash(control):
+    return control.evaluate("""async el => {
+        if (el.files.length !== 1) return '';
+        const bytes = await el.files[0].arrayBuffer();
+        const hash = await crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+    }""")
 
 
 def valid_date(value):
@@ -96,7 +141,7 @@ class ControlledATS:
                     return
                 response = route.fetch(max_redirects=0, timeout=3000)
                 try:
-                    if response.ok:
+                    if response.ok or response.status in (401, 403):
                         route.fulfill(response=response)
                     else:
                         route.abort()
@@ -112,58 +157,34 @@ class ControlledATS:
             uploaded = False
             for path in ("/contact", "/documents"):
                 response = page.goto(self.origin + path, timeout=3000)
+                if response and response.status in (401, 403):
+                    raise FormChallenge("The controlled portal denied access")
                 if not response or not response.ok or page.url != self.origin + path:
                     raise ValueError("The controlled form page was not available")
+                if page.locator("[data-controlled-challenge]:visible").count():
+                    raise FormChallenge("The portal requires owner interaction")
                 form = page.locator("form[data-controlled-ats]")
                 if form.count() != 1:
-                    raise ValueError("Unexpected form or authentication challenge")
-                controls = form.locator("input, textarea, select")
-                seen = set()
-                while True:
-                    if controls.count() > 40:
-                        raise ValueError("Too many form fields")
-                    active = [control for control in controls.all()
-                              if control.is_visible() and control.is_enabled()]
-                    names = [control.get_attribute("name") for control in active]
-                    if not all(names) or len(names) != len(set(names)):
-                        raise ValueError("Invalid or duplicate form field")
-                    control = next((item for name, item in zip(names, active, strict=True)
-                                    if name not in seen), None)
-                    if control is None:
+                    raise ValueError("Unexpected controlled form")
+                attempted = {}
+                for _ in range(81):
+                    if page.locator("[data-controlled-challenge]:visible").count():
+                        raise FormChallenge("The portal requires owner interaction")
+                    current = form_controls(form)
+                    pending = next(((field, control) for field, control in current.values()
+                                    if attempted.get(field.name, (None, None))[0] != field), None)
+                    if pending is None:
                         break
-                    raw = control.evaluate("""el => ({
-                        name: el.name,
-                        label: Array.from(el.labels ?? [], l => l.innerText).join(' '),
-                        kind: el.type, required: el.required,
-                        max_length: el.maxLength >= 0 ? el.maxLength : null,
-                        options: Array.from(el.options ?? [])
-                            .filter(o => !o.disabled && !o.parentElement?.disabled)
-                            .map(o => o.value),
-                        accept: el.accept ?? ''
-                    })""")
-                    field = Field(**raw)
-                    if field.name in {item.name for item in observed}:
-                        raise ValueError("Invalid or duplicate form field")
-                    seen.add(field.name)
-                    observed.append(field)
+                    field, control = pending
+                    attempted[field.name] = (field, None)
                     if field.kind == "file" and field.name == "resume":
                         accepted = {item.strip().lower() for item in field.accept.split(",")}
                         if field.accept and not accepted & {".pdf", "application/pdf", "*/*"}:
-                            blockers.append(field.name)
                             continue
                         control.set_input_files({
                             "name": "resume.pdf", "mimeType": "application/pdf", "buffer": pdf,
                         })
-                        staged = control.evaluate("""async el => {
-                            if (el.files.length !== 1) return '';
-                            const bytes = await el.files[0].arrayBuffer();
-                            const hash = await crypto.subtle.digest('SHA-256', bytes);
-                            return Array.from(new Uint8Array(hash), n =>
-                                n.toString(16).padStart(2, '0')).join('');
-                        }""")
-                        if staged != digest:
-                            raise ValueError("The browser did not stage the upload")
-                        uploaded = True
+                        attempted[field.name] = (field, digest)
                         continue
                     text_field = field.kind in {"text", "email", "tel", "textarea", "date"}
                     select_field = field.kind == "select-one"
@@ -176,19 +197,33 @@ class ControlledATS:
                             control.fill(value)
                         elif select_field and value in field.options:
                             control.select_option(value)
-                        if control.input_value() == value and control.evaluate(
-                            "el => el.validity.valid",
-                        ) and (text_field or select_field):
+                        if text_field or select_field:
+                            attempted[field.name] = (field, value)
+                else:
+                    raise ValueError("The controlled form did not settle")
+                for field, control in current.values():
+                    if any(item.name == field.name for item in observed):
+                        raise ValueError("Invalid or duplicate form field")
+                    observed.append(field)
+                    value = attempted[field.name][1]
+                    if value and control.evaluate("el => el.validity.valid"):
+                        if field.kind == "file":
+                            uploaded = upload_hash(control) == digest
+                            if uploaded:
+                                continue
+                        elif control.input_value() == value:
                             resolved[field.name] = value
                             continue
                     if field.required:
                         blockers.append(field.name)
             if not uploaded and "resume" not in blockers:
                 blockers.append("resume")
-            schema = json.dumps([asdict(item) for item in observed], sort_keys=True)
+            fields = tuple({key: value for key, value in asdict(item).items()
+                            if key != "constraints" or value} for item in observed)
+            schema = json.dumps(fields, sort_keys=True)
             return PreparedForm(
                 sha256(schema.encode()).hexdigest(), resolved, digest if uploaded else "",
-                tuple(blockers),
+                tuple(blockers), fields,
             )
         finally:
             context.close()

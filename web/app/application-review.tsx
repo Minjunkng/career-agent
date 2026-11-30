@@ -10,32 +10,63 @@ type Row = {
 };
 type Detail = Row & {
   resume_evidence: { id: string; text: string; evidence_revisions?: Record<string, number> }[];
+  mappable_fields?: { name: string; label: string }[];
+  form_changes?: { schema_changed: boolean; added: string[]; removed: string[];
+    changed: string[]; values_changed: string[] } | null;
   snapshot: {
   artifact_id: string; job_url?: string; adapter: string;
   pdf_sha256?: string;
-  form?: { fields: Record<string, string>; unresolved?: string[] };
+  form?: { fields: Record<string, string>; unresolved?: string[];
+    schema?: { name: string; label: string; required: boolean }[] };
   materials: { cover_letter?: { text: string; status?: string; source?: string };
-    answers?: { question: string; value?: string; status?: string; source?: string }[];
+    answers?: { question: string; value?: string; status?: string; source?: string; reason?: string;
+      answer_revision?: number; evidence_revisions?: Record<string, number> }[];
     ai_draft?: { model: string; schema: string } };
 } };
 type Policy = { revision: number; auto_submit: boolean; paused: boolean; controlled: boolean };
 type Activity = { id: number; kind: string; at: string };
+type AIUsage = { estimated_micros: number; reserved_micros: number; calls: number };
+type AITaskUsage = { today: AIUsage; month: AIUsage; configuration?: {
+  model: string; input_usd_per_million: string; output_usd_per_million: string;
+} | null };
+type TaskLimit = { daily_calls?: number; monthly_limit_micros?: number;
+  daily_limit_micros?: number };
 type Operations = { workers: { role: string; seen_at: string; recent: boolean;
   capabilities: Record<string, boolean> }[]; queue: Record<string, number>;
   oldest_queued_at: string | null; matching: { calls_today: number };
   ai_budget: { month_utc: string; estimated_micros: number; reserved_micros: number;
-    today: { estimated_micros: number; reserved_micros: number };
-    calls: number; limits_conflict: boolean; limits: { daily_matching_calls: number;
-      matching_concurrency: number; monthly_limit_micros: number; daily_limit_micros: number } | null };
+    today: AIUsage; tasks?: Record<string, AITaskUsage>;
+    calls: number; in_flight?: number; limits_conflict: boolean; limits: { daily_matching_calls?: number;
+      matching_concurrency?: number; monthly_limit_micros: number; daily_limit_micros: number;
+      daily_calls?: number | null; concurrency?: number | null;
+      task_limits?: Record<string, TaskLimit> } | null };
   notification_test: { status: string; channel: string | null; requested_at: string } | null;
   ai_drafting_enabled?: boolean;
+  owner_ai_configured?: boolean | null;
   daily: { date: string; confirmed: number; uncertain: number; held: number;
     notification_failures: number; active_sources: number; input_tokens: number; output_tokens: number };
   hold_reasons: { reason: string; count: number }[] };
 type Request = (path: string, method?: string, body?: unknown) => Promise<unknown>;
 
-export default function ApplicationReview({ request, token, timezone }: {
+const aiTasks: Record<string, string> = {
+  matching: "Matching",
+  "resume-evidence-extraction": "Résumé evidence import",
+  "material-drafting": "Application drafts",
+  "synthetic-smoke": "Synthetic provider check",
+};
+
+const usd = (micros: number) => new Intl.NumberFormat(undefined, {
+  style: "currency", currency: "USD", maximumFractionDigits: 6,
+}).format(micros / 1_000_000);
+
+function usageText(usage: AIUsage, spendLimit?: number) {
+  return [`${usd(usage.estimated_micros)} estimated spend`, `${usd(usage.reserved_micros)} reserved`,
+    ...(spendLimit === undefined ? [] : [`${usd(spendLimit)} limit`])].join(" · ");
+}
+
+export default function ApplicationReview({ request, token, timezone, verifiedAnswers }: {
   request: Request; token: string; timezone: string;
+  verifiedAnswers: { id: string; title: string; text: string; revision: number }[];
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -68,10 +99,6 @@ export default function ApplicationReview({ request, token, timezone }: {
   )) : null;
   const localTime = (value: string) =>
     new Date(value).toLocaleString(undefined, { timeZone: timezone, timeZoneName: "short" });
-  const usd = (micros: number) => new Intl.NumberFormat(undefined, {
-    style: "currency", currency: "USD", maximumFractionDigits: 6,
-  }).format(micros / 1_000_000);
-
   async function refresh() {
     const [applications, current, timeline, system] = await Promise.all([
       request("applications"), request("review-policy"), request("activity"), request("operations"),
@@ -142,22 +169,49 @@ export default function ApplicationReview({ request, token, timezone }: {
     <section id="ai-setup" className="mt-3" aria-labelledby="ai-setup-heading">
       <h3 id="ai-setup-heading" className="font-semibold">AI connection and budget</h3>
       {operations ? <>
-        {operations.ai_budget.limits ? <p>
+        {operations.ai_budget.limits?.daily_matching_calls !== undefined ? <p>
           Analysis worker configured · {operations.matching.calls_today} of {
             operations.ai_budget.limits.daily_matching_calls} matching requests today · {
             operations.ai_budget.limits.matching_concurrency} concurrent
-        </p> : <p>{operations.ai_budget.limits_conflict ? "Analysis workers report conflicting limits" :
+        </p> : <p>{operations.ai_budget.limits_conflict ? "API and analysis services report conflicting limits" :
           "No active paid analysis worker reports budget settings"}</p>}
-        <p>Today UTC · {usd(operations.ai_budget.today.estimated_micros)} estimated spend · {
-          usd(operations.ai_budget.today.reserved_micros)} reserved{
-            operations.ai_budget.limits && " · " +
-              usd(operations.ai_budget.limits.daily_limit_micros) + " limit"
-          }</p>
-        <p>{operations.ai_budget.month_utc} UTC · {usd(operations.ai_budget.estimated_micros)
-          } estimated spend · {usd(operations.ai_budget.reserved_micros)} reserved{
-            operations.ai_budget.limits && " · " +
-              usd(operations.ai_budget.limits.monthly_limit_micros) + " limit"
-          }</p>
+        {operations.owner_ai_configured === false &&
+          <p>Check the key, model, token rates and budget for enabled owner AI actions.</p>}
+        {operations.ai_budget.in_flight !== undefined && <p>
+          {operations.ai_budget.in_flight}{
+            operations.ai_budget.limits?.concurrency != null
+              && ` of ${operations.ai_budget.limits.concurrency}`
+          } shared AI requests in flight
+        </p>}
+        {operations.ai_budget.today.calls !== undefined && <p>
+          {operations.ai_budget.today.calls}{
+            operations.ai_budget.limits?.daily_calls != null && ` of ${operations.ai_budget.limits.daily_calls}`
+          } paid requests reserved today
+        </p>}
+        <p>Today UTC · {usageText(operations.ai_budget.today,
+          operations.ai_budget.limits?.daily_limit_micros)}</p>
+        <p>{operations.ai_budget.month_utc} UTC · {usageText(operations.ai_budget,
+          operations.ai_budget.limits?.monthly_limit_micros)}</p>
+        {operations.ai_budget.tasks && <details>
+          <summary className="cursor-pointer underline">Usage by AI task</summary>
+          <dl className="mt-2 space-y-2">
+            {Object.entries(operations.ai_budget.tasks).map(([task, usage]) => {
+              const limit = operations.ai_budget.limits?.task_limits?.[task];
+              const pricing = usage.configuration;
+              return <div key={task}>
+                <dt className="font-medium">{aiTasks[task] ?? task}</dt>
+                {pricing && <dd>{pricing.model} · {pricing.input_usd_per_million} input / {
+                  pricing.output_usd_per_million} output USD per million tokens</dd>}
+                <dd>Today UTC · {usage.today.calls}{
+                  limit?.daily_calls !== undefined && ` of ${limit.daily_calls}`
+                } requests · {usageText(usage.today, limit?.daily_limit_micros)}</dd>
+                <dd>Month UTC · {usage.month.calls} requests · {
+                  usageText(usage.month, limit?.monthly_limit_micros)
+                }</dd>
+              </div>;
+            })}
+          </dl>
+        </details>}
       </> : null}
       <button type="button" className="underline" disabled={busy}
         onClick={() => void run(async () => setOperations(await request("operations") as Operations))}>
@@ -234,7 +288,48 @@ export default function ApplicationReview({ request, token, timezone }: {
           <div key={key}><dt className="font-semibold">{key}</dt><dd className="break-words">{value}</dd></div>)}
       </dl>}
       {!!detail.snapshot.form?.unresolved?.length &&
-        <p>Required fields need review · {detail.snapshot.form.unresolved.join(", ")}</p>}
+        <p>Required fields need review · {detail.snapshot.form.unresolved.map((name) =>
+          detail.snapshot.form?.schema?.find((field) => field.name === name)?.label.trim() || name
+        ).join(", ")}</p>}
+      {!!detail.mappable_fields?.length && verifiedAnswers.length > 0 && <form
+        className="space-y-2" onSubmit={(event) => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          const answer = verifiedAnswers.find((entry) => entry.id === data.get("answer"));
+          if (!answer) return;
+          void run(async () => {
+            await request("applications/" + detail.id + "/prepare", "POST", {
+              version: detail.version, snapshot_id: detail.snapshot_id,
+              mapping: { field: data.get("field"), answer_id: answer.id, answer_revision: answer.revision },
+            });
+            await Promise.all([open(detail.id), refresh()]);
+          });
+        }}>
+        <label className="block">Unresolved technical field
+          <select name="field" className="block w-full rounded border p-1" required>
+            {detail.mappable_fields.map((field) =>
+              <option key={field.name} value={field.name}>{field.label}</option>)}
+          </select>
+        </label>
+        <label className="block">Verified answer
+          <select name="answer" className="block w-full rounded border p-1" required>
+            <option value="">Choose an answer</option>
+            {verifiedAnswers.map((answer) =>
+              <option key={answer.id} value={answer.id}>{answer.title} · {answer.text}</option>)}
+          </select>
+        </label>
+        <button className="underline" disabled={busy}>Map answer and prepare again</button>
+      </form>}
+      {detail.form_changes && (detail.form_changes.schema_changed ||
+        detail.form_changes.values_changed.length > 0) && <details>
+        <summary>Changes since the previous prepared form</summary>
+        {detail.form_changes.schema_changed && <p>The form schema changed.</p>}
+        {detail.form_changes.added.length > 0 && <p>Added · {detail.form_changes.added.join(", ")}</p>}
+        {detail.form_changes.removed.length > 0 && <p>Removed · {detail.form_changes.removed.join(", ")}</p>}
+        {detail.form_changes.changed.length > 0 && <p>Updated · {detail.form_changes.changed.join(", ")}</p>}
+        {detail.form_changes.values_changed.length > 0 &&
+          <p>Changed values · {detail.form_changes.values_changed.join(", ")}</p>}
+      </details>}
       {detail.snapshot.materials.cover_letter && <>
         {detail.snapshot.materials.cover_letter.source === "ai_evidence_selection" &&
           <p className="font-medium">Cover letter draft from AI-selected evidence</p>}
@@ -246,6 +341,13 @@ export default function ApplicationReview({ request, token, timezone }: {
           answer.source === "ai_evidence_selection" ? "AI-selected evidence" : "Draft from verified evidence"
         } · </span>}
         {answer.value ?? "Owner response needed"}
+        {answer.source === "owner_field_mapping" &&
+          <small className="block">Owner-mapped verified answer</small>}
+        {answer.status === "held" && answer.reason && <small className="block">{answer.reason}</small>}
+        {answer.answer_revision != null &&
+          <small className="block">Approved answer revision {answer.answer_revision}</small>}
+        {Object.entries(answer.evidence_revisions ?? {}).map(([id, revision]) =>
+          <small className="block break-all" key={id}>Evidence {id} · revision {revision}</small>)}
       </p>)}
       {(detail.snapshot.pdf_sha256 || detail.resume_evidence.length > 0) && <details>
         <summary>Résumé evidence and file checksum</summary>

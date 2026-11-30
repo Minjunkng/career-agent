@@ -19,11 +19,13 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from sqlalchemy import select
 
+from career_agent.ai_budget import Budget
 from career_agent.discovery import record_postings, stamp
 from career_agent.documents import artifacts
 from career_agent.knowledge import profile_row
 from career_agent.review import now_utc, stage_manual_once
 from career_agent.storage import database, jobs, transaction
+from career_agent.worker_health import write_heartbeat
 
 
 def ready(url):
@@ -73,6 +75,21 @@ def check_browser(env):
             page.get_by_role("button", name="Check setup status").click()
             budget_status = page.get_by_text("No active paid analysis worker")
             expect(budget_status).to_be_visible()
+            budget_panel = page.locator("#ai-setup")
+            expect(budget_panel.get_by_text("0 shared AI requests in flight")).to_be_visible()
+            budget_panel.get_by_text("Usage by AI task", exact=True).click()
+            expect(budget_panel.get_by_text("Résumé evidence import", exact=True)).to_be_visible()
+            expect(budget_panel.get_by_text("Application drafts", exact=True)).to_be_visible()
+            budget = Budget("1", "2", "5", model="fixture-matching")
+            write_heartbeat(database(env["DATABASE_URL"]), "analysis", {"analysis": True},
+                            now_utc(), ai_limits={
+                                **budget.public_limits(), "daily_matching_calls": 10,
+                                "matching_concurrency": 1, "matching_model": budget.public_model(),
+                            })
+            page.get_by_role("button", name="Refresh setup status").click()
+            expect(budget_panel.get_by_text(
+                "fixture-matching · 2 input / 5 output USD per million tokens",
+            )).to_be_visible()
             expect(page.get_by_role("button", name="Send a test notification")).to_be_disabled()
             page.get_by_label("Name", exact=True).fill("Synthetic Owner")
             page.get_by_role("button", name="Save profile").click()
@@ -94,8 +111,11 @@ def check_browser(env):
             expect(page.get_by_text("Synthetic PDF preview text.", exact=True)).to_be_visible()
             selector.select_option("text")
             page.get_by_label("Paste content").fill(
-                "Synthetic project report\nDiscarded sample line.",
+                "Projects\nSynthetic Study | Example Group\n"
+                "- Synthetic project report\n- Discarded sample line.",
             )
+            page.get_by_role("button", name="Preview extraction", exact=True).click()
+            expect(page.get_by_text("Synthetic Study · project · line 3")).to_be_visible()
             page.get_by_role("button", name="Import drafts").click()
             expect(page.get_by_text("Imported as drafts.")).to_be_visible()
             page.get_by_role("button", name="Load import batches").click()
@@ -104,10 +124,13 @@ def check_browser(env):
             ).click()
             review = page.get_by_role("region", name="Import review")
             expect(review.get_by_text("Synthetic project report").first).to_be_visible()
+            review.get_by_text("Edit draft fields").first.click()
+            review.get_by_label("Draft wording").first.fill("Corrected synthetic project evidence.")
             review.get_by_label("Decision").nth(0).select_option("verify")
             review.get_by_label("Decision").nth(1).select_option("retire")
             review.get_by_role("button", name="Apply selected decisions").click()
             expect(review.get_by_text("retired", exact=False)).to_be_visible()
+            expect(review.get_by_text("Corrected synthetic project evidence.")).to_be_visible()
 
         with process(api, env):
             ready(health)
@@ -132,8 +155,20 @@ def check_browser(env):
             review.get_by_role("button", name="Review exact PDF and LaTeX").click()
             expect(review.get_by_title("Reviewed application PDF")).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+            privacy = page.get_by_role("region", name="Workspace privacy")
+            privacy.get_by_role("button", name="Load privacy settings").click()
+            erase = privacy.get_by_role("button", name="Delete workspace data")
+            expect(erase).to_be_disabled()
+            confirmation = privacy.get_by_label("Type DELETE WORKSPACE DATA to confirm")
+            confirmation.fill("DELETE WORKSPACE DATA")
+            erase.click()
+            expect(page.get_by_label("Owner access token")).to_be_visible()
+            expect(page.get_by_text("Workspace data deleted", exact=False)).to_be_visible()
+            sign_in()
+            expect(page.get_by_label("Name", exact=True)).to_have_value("")
+            expect(page.get_by_text("Your career bank is empty.")).to_be_visible()
         browser.close()
-    print("Owner persistence, import review and mobile application review passed.")
+    print("Owner persistence, import and application review, and workspace erasure passed.")
 
 
 def sample_pdf():

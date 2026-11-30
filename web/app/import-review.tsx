@@ -3,15 +3,21 @@
 import { useState } from "react";
 
 type Batch = { id: string; format: string; created_at: string; records: number };
+type SourceLine = { text: string; page?: number | null; column?: number; line?: number;
+  latex_source?: string };
+export type ImportSource = SourceLine & {
+  heading?: SourceLine; group?: SourceLine; segments?: SourceLine[]; warnings?: string[];
+  extraction?: { schema: string; model: string };
+};
 type Entry = {
   position: number;
-  source: { text: string; page?: number | null; column?: number; line?: number; heading?: { text: string };
-    latex_source?: string };
-  record: { id: string; title: string; text: string; state: string; revision: number; organization?: string };
+  source: ImportSource;
+  record: { id: string; title: string; text: string; state: string; revision: number;
+    organization?: string | null; started_on?: string | null; ended_on?: string | null };
   suggestions: { kind: string; id: string; title: string }[];
 };
 type Detail = { id: string; entries: Entry[] };
-type Decision = "verify" | "retire";
+type Decision = "verify" | "retire" | "edit";
 type Request = (path: string, method?: string, body?: unknown) => Promise<unknown>;
 
 export default function ImportReview({ request, onSaved }: {
@@ -68,15 +74,27 @@ export default function ImportReview({ request, onSaved }: {
     </div>
     {detail && <form className="mt-3 space-y-3" onSubmit={(event) => {
       event.preventDefault();
+      const form = new FormData(event.currentTarget);
       void run(async () => {
         const changes = detail.entries.filter(({ record }) => decisions[record.id])
-          .map(({ record }) => ({ record_id: record.id, revision: record.revision,
-            action: decisions[record.id] }));
+          .map(({ record }) => {
+            const action = decisions[record.id];
+            const value = (field: string) => String(form.get(record.id + "-" + field) ?? "").trim();
+            const correction = {
+              title: value("title"), text: value("text"), organization: value("organization") || null,
+              started_on: value("started_on") || null, ended_on: value("ended_on") || null,
+            };
+            const changed = Object.entries(correction).some(([key, next]) =>
+              (record[key as keyof typeof correction] ?? null) !== next,
+            );
+            return { record_id: record.id, revision: record.revision, action,
+              ...(action === "edit" || (action === "verify" && changed) ? { correction } : {}) };
+          });
         await request("imports/batches/" + detail.id + "/review", "POST", { decisions: changes });
         await Promise.all([onSaved(), open(detail.id)]);
       });
     }}>
-      {detail.entries.map(({ source, record, position, suggestions }) => <fieldset key={record.id}
+      {detail.entries.map(({ source, record, position, suggestions }) => <fieldset key={record.id + ":" + record.revision}
         className="rounded border p-3">
         <legend className="px-1 font-semibold">{record.title} · {record.state}</legend>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -84,11 +102,34 @@ export default function ImportReview({ request, onSaved }: {
             {source.page != null && " · page " + source.page}
             {source.column && " · column " + source.column}</h3>
             {source.heading && <p className="text-sm">Section · {source.heading.text}</p>}
-            <p className="whitespace-pre-wrap break-words">{source.latex_source ?? source.text}</p></div>
+            {source.group && <p className="text-sm break-words">Group · {source.group.latex_source ?? source.group.text}</p>}
+            <p className="whitespace-pre-wrap break-words">{(source.segments ?? [source])
+              .map((line) => line.latex_source ?? line.text).join("\n")}</p>
+            {source.warnings?.map((warning) => <p key={warning} className="mt-1 text-sm">{warning}</p>)}</div>
           <div><h3 className="font-semibold">Current record</h3>
+            {source.extraction && <p className="text-sm">AI-selected source evidence · {source.extraction.model}</p>}
             {record.organization && <p className="text-sm">{record.organization}</p>}
+            {(record.started_on || record.ended_on) && <p className="text-sm">{
+              [record.started_on, record.ended_on].filter(Boolean).join(" to ")
+            }</p>}
             <p className="whitespace-pre-wrap break-words">{record.text}</p></div>
         </div>
+        {record.state === "draft" && <details className="mt-2">
+          <summary>Edit draft fields</summary>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            {(["title", "organization", "started_on", "ended_on"] as const).map((field, index) =>
+              <label key={field} className="block">
+                {["Draft title", "Organization", "Start date", "End date"][index]}
+                <input className="block w-full rounded border p-1" name={record.id + "-" + field}
+                  type={index >= 2 ? "date" : "text"} maxLength={200}
+                  defaultValue={record[field] ?? ""} disabled={busy} />
+              </label>)}
+          </div>
+          <label className="mt-2 block">Draft wording
+            <textarea className="block w-full rounded border p-1" name={record.id + "-text"}
+              rows={3} maxLength={16000} defaultValue={record.text} disabled={busy} />
+          </label>
+        </details>}
         {suggestions.length > 0 && <ul className="mt-2 text-sm">
           {suggestions.map((item) => <li key={item.kind + item.id}>
             {item.kind === "duplicate" ? "Possible duplicate" : "Check dates"} · {item.title}
@@ -106,6 +147,7 @@ export default function ImportReview({ request, onSaved }: {
             });
           }}>
             <option value="">Keep as draft</option>
+            <option value="edit">Save edits as draft</option>
             <option value="verify">Verify</option>
             <option value="retire">Reject draft</option>
           </select>

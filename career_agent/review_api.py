@@ -1,5 +1,7 @@
+import os
 from hashlib import sha256
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -13,9 +15,11 @@ from career_agent.drafting import (
     drafts_enabled,
     select_drafts,
 )
+from career_agent.import_ai import imports_enabled
 from career_agent.knowledge import Profile, profile_row, records
+from career_agent.matching import configured_budget
 from career_agent.materials import PreviewRequest, Question, normalized_question, preview_package
-from career_agent.preparation import requeue_controlled
+from career_agent.preparation import mapping_fields, requeue_controlled
 from career_agent.review import (
     ReviewConflict,
     application,
@@ -50,9 +54,16 @@ class Outcome(BaseModel):
     outcome: Literal["submitted_manually", "interview", "rejected", "offer", "withdrawn"]
 
 
+class FieldMapping(BaseModel):
+    field: str = Field(min_length=1, max_length=200)
+    answer_id: UUID
+    answer_revision: int = Field(ge=1)
+
+
 class PrepareAgain(BaseModel):
     version: int = Field(ge=1)
     snapshot_id: str
+    mapping: FieldMapping | None = None
 
 
 class ManualAnswer(BaseModel):
@@ -66,6 +77,24 @@ class ManualMaterials(PreviewRequest):
     cover_letter_text: str | None = Field(default=None, max_length=12000)
     edited_answers: list[ManualAnswer] = Field(default_factory=list, max_length=30)
     use_ai: bool = False
+
+
+def describe_form_changes(previous, current):
+    if not previous or not current:
+        return None
+    before = {field["name"]: field for field in previous.get("schema", [])}
+    after = {field["name"]: field for field in current.get("schema", [])}
+    earlier = previous["fields"]
+    later = current["fields"]
+    return {
+        "schema_changed": previous["fingerprint"] != current["fingerprint"],
+        "added": sorted(after.keys() - before.keys()) if before else [],
+        "removed": sorted(before.keys() - after.keys()) if after else [],
+        "changed": sorted(name for name in before.keys() & after.keys()
+                          if before[name] != after[name]),
+        "values_changed": sorted(name for name in earlier.keys() | later.keys()
+                                 if earlier.get(name) != later.get(name)),
+    }
 
 
 def manual_artifact(conn, ident, body):
@@ -127,9 +156,18 @@ def review_router(owner, mode):
                 artifacts.c.id == frozen["artifact_id"], artifacts.c.job_id == row.job_id,
                 artifacts.c.data["pdf_sha256"].as_string() == frozen["pdf_sha256"],
             )).scalar_one_or_none() or []
+            previous_form = None
+            previous_id = frozen.get("previous_form_snapshot_id")
+            if previous_id:
+                previous_form = snapshot(conn, previous_id).get("form")
             return {
                 "id": row.id, "job_id": row.job_id, "status": row.status, **row.data,
                 "snapshot": frozen, "resume_evidence": evidence,
+                "form_changes": describe_form_changes(previous_form, frozen.get("form")),
+                "mappable_fields": [
+                    {"name": field.name, "label": field.label.strip()}
+                    for field in mapping_fields(frozen).values()
+                ] if row.status == "held" and frozen["adapter"] == "controlled" else [],
             }
 
     @router.post("/applications/{ident}/decision")
@@ -191,7 +229,9 @@ def review_router(owner, mode):
             raise HTTPException(409, "Form preparation is restricted to the controlled test portal")
         try:
             return requeue_controlled(database(database_url()), ident, body.version,
-                                      body.snapshot_id, now_utc())
+                                      body.snapshot_id, now_utc(),
+                                      mapping=body.mapping.model_dump(mode="json")
+                                      if body.mapping else None)
         except ReviewConflict as error:
             raise HTTPException(409, str(error)) from None
 
@@ -243,8 +283,27 @@ def review_router(owner, mode):
     @router.get("/operations")
     def read_operations(response: Response):
         response.headers["Cache-Control"] = "no-store"
+        api_limits = None
+        api_models = {}
+        owner_tasks = [
+            task for task, enabled in (
+                ("material-drafting", drafts_enabled(mode)),
+                ("resume-evidence-extraction", imports_enabled(mode)),
+            ) if enabled
+        ]
+        if os.getenv("OPENAI_API_KEY"):
+            for task in owner_tasks:
+                try:
+                    budget = configured_budget(task)
+                except ValueError:
+                    continue
+                if budget.model:
+                    api_limits = budget.public_limits()
+                    api_models[task] = budget.public_model()
         with database(database_url()).connect() as conn:
-            status = operation_status(conn, now_utc())
-            return {**status, "ai_drafting_enabled": drafts_enabled(mode)}
+            status = operation_status(conn, now_utc(), api_limits=api_limits, api_models=api_models)
+            return {**status, "ai_drafting_enabled": drafts_enabled(mode),
+                    "owner_ai_configured": (len(api_models) == len(owner_tasks)
+                                            if owner_tasks else None)}
 
     return router

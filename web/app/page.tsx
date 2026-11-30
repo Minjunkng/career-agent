@@ -34,7 +34,8 @@ export default async function Dashboard() {
           {mode?.mode === "demo" ? "Demo mode" : mode ? "Live discovery · Dry run" : "Offline"}
         </span>
       </header>
-      {mode?.owner_configured && <CareerBank canDiscover={mode.mode === "live_dry_run"} />}
+      {mode?.owner_configured && <CareerBank canDiscover={mode.mode === "live_dry_run"}
+        canUseAIImports={mode.ai_import_enabled === true} />}
       {mode?.mode === "demo" && <>
       <h1 className="mb-7 font-serif text-4xl sm:text-5xl">Job assessment</h1>
       {assessment ? (
