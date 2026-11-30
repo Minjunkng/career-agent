@@ -372,6 +372,8 @@ def deliver_one(engine, sender, now=now_utc):
                              .values(status="obsolete"))
                 return True
         lease = str(uuid4())
+        if notice["kind"] == "test":
+            notice = {**notice, "channel": "inbox" if sender is inbox_delivery else "smtp"}
         conn.execute(outbox.update().where(outbox.c.id == queued.id).values(
             status="notifying",
             data={**notice, "lease": lease, "due": stamp(start + timedelta(minutes=1))},

@@ -23,6 +23,13 @@ from pypdf import PdfWriter
 from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 
+from career_agent.ai_budget import (
+    Budget,
+    daily_usage,
+    monthly_usage,
+    reserve_request,
+    settle_request,
+)
 from career_agent.browser import ControlledATS, PreparedForm
 from career_agent.browser_broker import IsolatedATS
 from career_agent.controlled_demo import (
@@ -34,6 +41,7 @@ from career_agent.controlled_demo import (
 from career_agent.demo import FakeProvider
 from career_agent.documents import artifacts, generate_once, render_resume
 from career_agent.isolated_browser import create_broker
+from career_agent.knowledge import Fact, profile_row, save_fact
 from career_agent.main import create_app
 from career_agent.matching import activate_match_config, analyze_once
 from career_agent.preparation import prepare_controlled_once, requeue_controlled
@@ -64,6 +72,34 @@ NOW = datetime(2026, 11, 28, 16, tzinfo=UTC)
 FORM = {"name": "Synthetic Owner", "email": "owner@example.invalid"}
 TOKEN = "synthetic-review-owner-token-over-32-chars"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def test_shared_ai_budget_serializes_task_reservations(store):
+    engine, _ = store
+    budget = Budget("0.000200", "2", "5", daily_usd="0.000090")
+    with transaction(engine) as conn:
+        conn.execute(outbox.insert().values(
+            id="match-cost:2026-11", status="quota", data={"estimated_micros": 10},
+        ))
+
+    def claim(task):
+        with transaction(engine) as conn:
+            return reserve_request(conn, budget, task, NOW, 80)
+
+    with ThreadPoolExecutor(2) as pool:
+        reservations = list(pool.map(claim, ["matching", "synthetic-smoke"]))
+    accepted, = filter(None, reservations)
+    usage = {"input_tokens": 3, "output_tokens": 2}
+    with transaction(engine) as conn:
+        assert monthly_usage(conn, "2026-11")["reserved_micros"] == 80
+        assert settle_request(conn, accepted, budget, usage) == 16
+        assert settle_request(conn, accepted, budget, usage) is None
+        assert monthly_usage(conn, "2026-11") == {
+            "estimated_micros": 26, "reserved_micros": 0, "calls": 1, **usage,
+        }
+        assert daily_usage(conn, "2026-11-28")["estimated_micros"] == 16
+        assert reserve_request(conn, budget, "matching", NOW, 80) is None
+        assert reserve_request(conn, budget, "matching", NOW + timedelta(days=1), 80)
 
 
 @pytest.fixture
@@ -271,6 +307,8 @@ def test_owner_can_request_one_notification_test_per_hour(store):
     assert client.post(path).status_code == 401
     assert client.post(path, headers=AUTH).status_code == 202
     assert client.post(path, headers=AUTH).status_code == 409
+    queued = client.get("/api/operations", headers=AUTH).json()["notification_test"]
+    assert queued["status"] == "queued"
     observed = []
 
     def inbox(notice):
@@ -279,6 +317,8 @@ def test_owner_can_request_one_notification_test_per_hour(store):
 
     assert deliver_one(engine, inbox)
     assert len(observed) == 1 and observed[0]["application_id"] is None
+    delivered = client.get("/api/operations", headers=AUTH).json()["notification_test"]
+    assert delivered == {**queued, "status": "delivered", "channel": "smtp"}
     assert any(item["kind"] == "notification.test"
                for item in client.get("/api/activity", headers=AUTH).json())
 
@@ -346,6 +386,78 @@ def test_review_is_24_elapsed_hours_across_dst(store):
     assert deadline.astimezone(local_zone).hour == 23
 
 
+@pytest.mark.parametrize("result", ["valid", "invented", "stale", "budget", "disabled"])
+def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, result):
+    engine, _ = store
+    fact = Fact(kind="skill", title="SQL", text="Validated inventory with SQL.",
+                provenance="Synthetic work log")
+    with transaction(engine) as conn:
+        save_fact(conn, fact, "fact", 1, "verified", insert=True)
+        row = conn.execute(select(artifacts.c.data)).scalar_one()
+        conn.execute(artifacts.update().values(
+            profile_revision=profile_row(conn).revision,
+            data={**row, "verified_claims": [
+                {**row["verified_claims"][0], "evidence_revisions": {"fact": 1}},
+            ]},
+        ))
+    with transaction(engine) as conn:
+        ident = stage(conn, "artifact", NOW)
+    old = state(engine, ident)
+    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)), headers=AUTH)
+    calls = []
+
+    class Provider:
+        model = "synthetic-contract"
+
+        def structured(self, *, payload, text_format, **_):
+            calls.append(payload)
+            assert payload == {
+                "job_title": "Analyst", "cover_letter_requested": True,
+                "questions": [{
+                    "index": 0, "text": "Describe a project using SQL", "max_length": 80,
+                }],
+                "claims": [{"index": 0, "text": fact.text}],
+            }
+            if result == "stale":
+                with transaction(engine) as conn:
+                    save_fact(conn, fact, "fact", 2, "retired")
+            return text_format(
+                letter_claim_indices=[99 if result == "invented" else 0],
+                answers=[{"question_index": 0, "claim_indices": [0]}],
+            ), {"input_tokens": 12, "output_tokens": 8}
+
+    monkeypatch.setenv("CAREER_AGENT_AI_DRAFTS_ENABLED", "0" if result == "disabled" else "1")
+    monkeypatch.setattr("career_agent.drafting.configured_provider", Provider)
+    monkeypatch.setattr("career_agent.drafting.configured_budget", lambda: Budget(
+        "0.000001" if result == "budget" else "1", "2", "5",
+    ))
+    response = client.post(f"/api/applications/{ident}/materials", json={
+        "version": old.data["version"], "artifact_id": "artifact",
+        "cover_letter": True, "use_ai": True, "questions": [
+            {"question": "Describe a project using SQL", "max_length": 80},
+            {"question": "Describe your experience with work visa sponsorship"},
+        ],
+    })
+    assert response.status_code == {
+        "valid": 200, "invented": 503, "stale": 409, "budget": 429, "disabled": 503,
+    }[result], response.text
+    assert len(calls) == (0 if result in {"budget", "disabled"} else 1)
+    operations = client.get("/api/operations").json()
+    assert operations["ai_budget"]["estimated_micros"] == (64 if calls else 0)
+    current = client.get(f"/api/applications/{ident}").json()
+    if result != "valid":
+        assert current["snapshot_id"] == old.data["snapshot_id"]
+        return
+    assert current["snapshot_id"] != old.data["snapshot_id"] and current["status"] == "manual"
+    package = current["snapshot"]["materials"]
+    assert package["ai_draft"]["model"] == "synthetic-contract"
+    assert fact.text in package["cover_letter"]["text"]
+    draft, held = package["answers"]
+    assert draft["value"] == fact.text and draft["evidence_revisions"] == {"fact": 1}
+    assert draft["status"] == "draft_for_review"
+    assert held["status"] == "held"
+
+
 def test_manual_handoff_activity_and_outcome_api(store):
     engine, _ = store
     assert stage_manual_once(engine, NOW)
@@ -360,7 +472,12 @@ def test_manual_handoff_activity_and_outcome_api(store):
     row, = client.get("/api/applications", headers=AUTH).json()
     assert row["status"] == "manual" and row["deadline"] is None
     path = f"/api/applications/{row['id']}"
-    assert client.get(path, headers=AUTH).json()["snapshot"]["artifact_id"] == "artifact"
+    stored = client.get(path, headers=AUTH)
+    assert stored.headers["Cache-Control"] == "no-store"
+    assert stored.json()["snapshot"]["artifact_id"] == "artifact"
+    assert stored.json()["resume_evidence"] == [
+        {"id": "fact", "text": "Validated inventory with SQL."},
+    ]
     revised = client.post(path + "/materials", headers=AUTH, json={
         "version": row["version"], "artifact_id": "artifact", "cover_letter": True,
         "questions": [{"question": "Unknown question"}],

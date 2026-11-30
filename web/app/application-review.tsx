@@ -5,20 +5,30 @@ import { useEffect, useState } from "react";
 type Row = {
   id: string; job_id: string; version: number; snapshot_id: string;
   title: string; employer: string; status: string; deadline: string | null;
+  reminder_sent?: boolean;
   outcome: string | null; reason?: string; receipt?: { reference: string };
 };
-type Detail = Row & { snapshot: {
+type Detail = Row & {
+  resume_evidence: { id: string; text: string; evidence_revisions?: Record<string, number> }[];
+  snapshot: {
   artifact_id: string; job_url?: string; adapter: string;
   pdf_sha256?: string;
   form?: { fields: Record<string, string>; unresolved?: string[] };
-  materials: { cover_letter?: { text: string; status?: string };
-    answers?: { question: string; value?: string; status?: string }[] };
+  materials: { cover_letter?: { text: string; status?: string; source?: string };
+    answers?: { question: string; value?: string; status?: string; source?: string }[];
+    ai_draft?: { model: string; schema: string } };
 } };
 type Policy = { revision: number; auto_submit: boolean; paused: boolean; controlled: boolean };
 type Activity = { id: number; kind: string; at: string };
 type Operations = { workers: { role: string; seen_at: string; recent: boolean;
   capabilities: Record<string, boolean> }[]; queue: Record<string, number>;
-  oldest_queued_at: string | null; matching: { calls_today: number; estimated_month_micros: number };
+  oldest_queued_at: string | null; matching: { calls_today: number };
+  ai_budget: { month_utc: string; estimated_micros: number; reserved_micros: number;
+    today: { estimated_micros: number; reserved_micros: number };
+    calls: number; limits_conflict: boolean; limits: { daily_matching_calls: number;
+      matching_concurrency: number; monthly_limit_micros: number; daily_limit_micros: number } | null };
+  notification_test: { status: string; channel: string | null; requested_at: string } | null;
+  ai_drafting_enabled?: boolean;
   daily: { date: string; confirmed: number; uncertain: number; held: number;
     notification_failures: number; active_sources: number; input_tokens: number; output_tokens: number };
   hold_reasons: { reason: string; count: number }[] };
@@ -32,6 +42,7 @@ export default function ApplicationReview({ request, token, timezone }: {
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
   const [operations, setOperations] = useState<Operations | null>(null);
+  const [clock, setClock] = useState(0);
   const [pdf, setPdf] = useState("");
   const [tex, setTex] = useState("");
   const [message, setMessage] = useState("");
@@ -41,10 +52,25 @@ export default function ApplicationReview({ request, token, timezone }: {
   const [letterText, setLetterText] = useState("");
   const [answerEdits, setAnswerEdits] = useState<Record<string, string>>({});
   const questionList = [...new Set(questions.split("\n").map((line) => line.trim()).filter(Boolean))];
+  const channelTest = operations?.notification_test;
+  const reviewWorkers = operations?.workers.filter((worker) =>
+    worker.recent && worker.capabilities.review) ?? [];
 
   useEffect(() => () => { if (pdf) URL.revokeObjectURL(pdf); }, [pdf]);
+  const activeDeadline = detail?.status === "pending_review" ? detail.deadline : null;
+  useEffect(() => {
+    if (!activeDeadline) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [activeDeadline]);
+  const minutesLeft = activeDeadline ? Math.max(0, Math.ceil(
+    (Date.parse(activeDeadline) - clock) / 60_000,
+  )) : null;
   const localTime = (value: string) =>
     new Date(value).toLocaleString(undefined, { timeZone: timezone, timeZoneName: "short" });
+  const usd = (micros: number) => new Intl.NumberFormat(undefined, {
+    style: "currency", currency: "USD", maximumFractionDigits: 6,
+  }).format(micros / 1_000_000);
 
   async function refresh() {
     const [applications, current, timeline, system] = await Promise.all([
@@ -75,6 +101,7 @@ export default function ApplicationReview({ request, token, timezone }: {
       ? item.snapshot.materials.cover_letter.text : "");
     setAnswerEdits(Object.fromEntries(answers.filter((answer) => answer.status === "owner_edit")
       .map((answer) => [answer.question, answer.value ?? ""])));
+    setClock(Date.now());
     setDetail(item);
   }
 
@@ -112,11 +139,52 @@ export default function ApplicationReview({ request, token, timezone }: {
       </button>
     </div>
     {message && <p role="alert" className="mt-2 text-red-800">{message}</p>}
+    <section id="ai-setup" className="mt-3" aria-labelledby="ai-setup-heading">
+      <h3 id="ai-setup-heading" className="font-semibold">AI connection and budget</h3>
+      {operations ? <>
+        {operations.ai_budget.limits ? <p>
+          Analysis worker configured · {operations.matching.calls_today} of {
+            operations.ai_budget.limits.daily_matching_calls} matching requests today · {
+            operations.ai_budget.limits.matching_concurrency} concurrent
+        </p> : <p>{operations.ai_budget.limits_conflict ? "Analysis workers report conflicting limits" :
+          "No active paid analysis worker reports budget settings"}</p>}
+        <p>Today UTC · {usd(operations.ai_budget.today.estimated_micros)} estimated spend · {
+          usd(operations.ai_budget.today.reserved_micros)} reserved{
+            operations.ai_budget.limits && " · " +
+              usd(operations.ai_budget.limits.daily_limit_micros) + " limit"
+          }</p>
+        <p>{operations.ai_budget.month_utc} UTC · {usd(operations.ai_budget.estimated_micros)
+          } estimated spend · {usd(operations.ai_budget.reserved_micros)} reserved{
+            operations.ai_budget.limits && " · " +
+              usd(operations.ai_budget.limits.monthly_limit_micros) + " limit"
+          }</p>
+      </> : null}
+      <button type="button" className="underline" disabled={busy}
+        onClick={() => void run(async () => setOperations(await request("operations") as Operations))}>
+        {operations ? "Refresh setup status" : "Check setup status"}
+      </button>
+    </section>
+    {operations && <section className="my-3 space-y-1" aria-labelledby="notifications-setup-heading">
+      <h3 id="notifications-setup-heading" className="font-semibold">Notifications</h3>
+      <p>{reviewWorkers.length === 0 ? "No active review worker" :
+        reviewWorkers.every((worker) => worker.capabilities.smtp) ? "Active channel · Email" :
+          reviewWorkers.some((worker) => worker.capabilities.smtp) ? "Review workers use different channels" :
+            "Active channel · Dashboard inbox"}</p>
+      {channelTest && <p>Test requested {localTime(channelTest.requested_at)} · {
+        channelTest.status === "delivered" ?
+          channelTest.channel === "smtp" ? "Accepted by mail server" :
+            channelTest.channel === "inbox" ? "Delivered to dashboard inbox" : "Delivered" :
+          channelTest.status === "dead" ? "Delivery failed" :
+            channelTest.status === "obsolete" ? "Cancelled" : "Waiting for delivery"
+      }</p>}
+      <button type="button" className="underline" disabled={busy || !reviewWorkers.length ||
+        channelTest?.status === "queued" || channelTest?.status === "notifying"}
+        onClick={() => void run(async () => {
+          await request("operations/notification-test", "POST");
+          setOperations(await request("operations") as Operations);
+        })}>Send a test notification</button>
+    </section>}
     {policy && <div className="my-3 flex flex-wrap gap-4">
-      <button type="button" className="underline" disabled={busy} onClick={() => void run(async () => {
-        await request("operations/notification-test", "POST");
-        setMessage("Test queued. Use Load applications to refresh the activity log.");
-      })}>Send a test notification</button>
       <button type="button" className="underline" disabled={busy} onClick={() => void run(async () => {
         await request("review-policy", "PUT", { revision: policy.revision,
           auto_submit: policy.auto_submit, paused: !policy.paused });
@@ -145,7 +213,11 @@ export default function ApplicationReview({ request, token, timezone }: {
     {detail && <div className="mt-3 space-y-3 rounded border p-3">
       <h3 className="font-semibold">{detail.title} · {detail.employer}</h3>
       <p>{detail.status.replaceAll("_", " ")}{detail.reason && " · " + detail.reason}</p>
-      {detail.deadline && <p>Review deadline {localTime(detail.deadline)}</p>}
+      {detail.deadline && <p>Review deadline <time dateTime={detail.deadline}>
+        {localTime(detail.deadline)}
+      </time>{minutesLeft === null ? "" : minutesLeft === 0 ? " · Review window elapsed" :
+          ` · ${Math.floor(minutesLeft / 60)} h ${minutesLeft % 60} min remaining`}</p>}
+      {activeDeadline && <p>{detail.reminder_sent ? "Review reminder delivered" : "Review notice delivered"}</p>}
       {detail.receipt && <p>Controlled receipt {detail.receipt.reference}</p>}
       {detail.outcome && <p>Recorded outcome {detail.outcome.replaceAll("_", " ")}</p>}
       {["interview", "offer"].includes(detail.outcome ?? "") &&
@@ -163,16 +235,31 @@ export default function ApplicationReview({ request, token, timezone }: {
       </dl>}
       {!!detail.snapshot.form?.unresolved?.length &&
         <p>Required fields need review · {detail.snapshot.form.unresolved.join(", ")}</p>}
-      {detail.snapshot.materials.cover_letter &&
-        <p className="whitespace-pre-wrap">{detail.snapshot.materials.cover_letter.text}</p>}
+      {detail.snapshot.materials.cover_letter && <>
+        {detail.snapshot.materials.cover_letter.source === "ai_evidence_selection" &&
+          <p className="font-medium">Cover letter draft from AI-selected evidence</p>}
+        <p className="whitespace-pre-wrap">{detail.snapshot.materials.cover_letter.text}</p>
+      </>}
       {detail.snapshot.materials.answers?.map((answer, index) => <p key={index}>
         <strong>{answer.question}</strong><br />
-        {answer.status === "draft_for_review" && <span>Draft from verified evidence · </span>}
+        {answer.status === "draft_for_review" && <span>{
+          answer.source === "ai_evidence_selection" ? "AI-selected evidence" : "Draft from verified evidence"
+        } · </span>}
         {answer.value ?? "Owner response needed"}
       </p>)}
+      {(detail.snapshot.pdf_sha256 || detail.resume_evidence.length > 0) && <details>
+        <summary>Résumé evidence and file checksum</summary>
+        {detail.snapshot.pdf_sha256 && <p className="break-all">PDF SHA-256 {detail.snapshot.pdf_sha256}</p>}
+        <ul className="space-y-2">{detail.resume_evidence.map((item) => <li key={item.id}>
+          <p className="break-words">{item.text}</p>
+          {Object.entries(item.evidence_revisions ?? {}).map(([id, revision]) =>
+            <small className="block break-all" key={id}>Evidence {id} · revision {revision}</small>)}
+        </li>)}</ul>
+      </details>}
       {detail.snapshot.adapter === "manual" && ["manual", "held"].includes(detail.status) &&
         <form className="my-3 space-y-2" onSubmit={(event) => {
           event.preventDefault();
+          const useAi = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "ai";
           void run(async () => {
             if (questionList.length > 30) throw new Error("Enter up to 30 screening questions.");
             const assessment = await request("jobs/" + detail.job_id + "/assessment") as
@@ -182,6 +269,7 @@ export default function ApplicationReview({ request, token, timezone }: {
             }
             await request("applications/" + detail.id + "/materials", "POST", {
               artifact_id: assessment.resume.id, version: detail.version, cover_letter: letter,
+              use_ai: useAi,
               cover_letter_text: letter ? letterText : null,
               questions: questionList.map((question) => ({ question })),
               edited_answers: questionList.filter((question) => answerEdits[question]?.trim())
@@ -206,7 +294,15 @@ export default function ApplicationReview({ request, token, timezone }: {
               value={answerEdits[question] ?? ""}
               onChange={(event) => setAnswerEdits((old) => ({ ...old, [question]: event.target.value }))} />
           </label>)}
-          <button className="underline" disabled={busy}>Save a new manual package</button>
+          <div className="flex flex-wrap gap-3">
+            <button className="underline" disabled={busy}>Save a new manual package</button>
+            {operations?.ai_drafting_enabled && <button className="underline" disabled={busy}
+              type="submit" value="ai">Draft with AI for review</button>}
+          </div>
+          {operations?.ai_drafting_enabled && <p className="text-sm">
+            AI drafting sends verified statements and eligible questions to the configured provider
+            and uses your AI budget. Review the resulting manual package before use.
+          </p>}
         </form>}
       <button type="button" className="underline" disabled={busy}
         onClick={() => void run(() => preview(detail))}>Review exact PDF and LaTeX</button>
@@ -269,10 +365,6 @@ export default function ApplicationReview({ request, token, timezone }: {
         {status} · {count}
       </p>)}
       {operations.oldest_queued_at && <p>Oldest queued work {localTime(operations.oldest_queued_at)}</p>}
-      <p>Matching calls today · {operations.matching.calls_today}</p>
-      <p>Estimated matching spend this month · {new Intl.NumberFormat(undefined, {
-        style: "currency", currency: "USD", maximumFractionDigits: 4,
-      }).format(operations.matching.estimated_month_micros / 1_000_000)}</p>
       <h3 className="mt-3 font-semibold">Daily activity · {operations.daily.date} UTC</h3>
       <p>{operations.daily.confirmed} confirmed · {operations.daily.uncertain} uncertain · {operations.daily.held} held</p>
       <p>{operations.daily.active_sources} active sources · {operations.daily.notification_failures} notification failures</p>

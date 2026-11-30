@@ -6,6 +6,7 @@
 | Lever global | Public Postings API | Pending | Pending |
 | Lever EU | Public Postings API, fixture-tested | Pending | Pending |
 | Ashby | Public Posting API, listed jobs only | Pending | Pending |
+| SmartRecruiters | Public Posting API, up to 100 active postings per board | Manual handoff | Pending |
 | Saved employer page | Owner-supplied JobPosting JSON-LD and board-link suggestions | Manual handoff | Manual handoff |
 | Approved employer page | Scheduled HTTPS JobPosting reads with robots and DNS checks | Manual handoff | Manual handoff |
 
@@ -34,6 +35,10 @@ against the configured hostname, and rejects redirects and non-public or
 mixed DNS answers. It reads one page and its robots policy only, with bounded
 response sizes. It honors any matching disallow and holds rules it cannot
 interpret conservatively. Absence from the page does not prove closure.
+Recognized public ATS links become persistent suggestions, including on
+pages without embedded postings. When the owner enables automatic
+enrollment for a page, it can automatically enroll up to 30 recognized
+boards in total. Each new board records its source page.
 Robots guidance follows the [Robots Exclusion Protocol](https://www.rfc-editor.org/rfc/rfc9309.html).
 
 On 2026-11-28, two runs of the independent worker processed 771 Greenhouse and
@@ -43,6 +48,12 @@ due with a controlled database timestamp to exercise recurrence without a
 Ashby smoke test normalized 79 public postings. These are read-only checks
 and use no owner profile data.
 
+On 2026-11-30 the SmartRecruiters board smoke normalized one posting from
+the provider's own public board. The adapter requests listing pages and
+details from the documented API host. Incomplete, oversized, and inconsistent
+scans preserve the previous inventory.
+
 [Greenhouse Job Board API](https://docs.greenhouse.io/job-board.html) ·
 [Lever Postings API](https://github.com/lever/postings-api) ·
-[Ashby Public Posting API](https://developers.ashbyhq.com/docs/public-job-posting-api)
+[Ashby Public Posting API](https://developers.ashbyhq.com/docs/public-job-posting-api) ·
+[SmartRecruiters Posting API](https://developers.smartrecruiters.com/docs/posting-api)

@@ -92,6 +92,18 @@ def test_role_aliases_and_rare_late_evidence_survive_retrieval():
     assert results[0]["revision"] == 3 and "PostgreSQL" in results[0]["text"]
 
 
+def test_resume_focus_covers_all_supported_mandatory_requirements():
+    requirements = [example("sql"), example("python", quote="Python required")]
+    description = "SQL required. Python required."
+    evidence = [{"id": "sql"}, {"id": "python"}]
+    with pytest.raises(ValueError, match="missing mandatory evidence"):
+        evaluate(Findings(requirements=requirements, resume_focus=["sql"]), description, evidence)
+    result = evaluate(
+        Findings(requirements=requirements, resume_focus=["python", "sql"]), description, evidence,
+    )
+    assert result["resume_focus"] == ["python", "sql"]
+
+
 def test_explicit_hard_preferences_and_soft_fit():
     posting = {"title": "Analyst", "location": "Toronto", "work_mode": "onsite"}
     profile = Profile(target_roles=["Analyst"], regions=["Vancouver"], work_mode="remote")
@@ -102,13 +114,16 @@ def test_explicit_hard_preferences_and_soft_fit():
     assert matches_preferences(hard, {"title": "Analyst"})
 
 
-def test_paid_smoke_checks_cost_before_provider_call():
+def test_paid_smoke_checks_cost_before_provider_call(tmp_path, monkeypatch):
     class Provider:
         def assess(self, *_):
             pytest.fail("Request should not be made")
 
+    url = f"sqlite:///{(tmp_path / 'smoke.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    command.upgrade(Config("alembic.ini"), "head")
     with pytest.raises(ValueError, match="budget"):
-        synthetic_provider_smoke(Provider(), Budget("0.001", "2", "5"))
+        synthetic_provider_smoke(Provider(), Budget("0.001", "2", "5"), database(url))
 
 
 def test_matching_worker_uses_only_verified_evidence_and_persists_usage(tmp_path, monkeypatch):

@@ -240,7 +240,7 @@ def configured_compiler():
     return Tectonic(executable, cache)
 
 
-def relevant_claims(facts, requirements, evidence_order=(), *, job_title=""):
+def relevant_claims(facts, requirements, evidence_order=(), *, job_title="", focus=()):
     priority = {"mandatory": 3, "preferred": 2, "context": 1}
     ranked = {}
     for requirement in requirements:
@@ -249,7 +249,8 @@ def relevant_claims(facts, requirements, evidence_order=(), *, job_title=""):
                 requirement.get("priority"), 1,
             )
     revisions = {row.id: row.revision for row in facts if row.kind != "bullet"}
-    order = {ref: index for index, ref in enumerate(evidence_order)}
+    order = {ref: index for index, ref in enumerate(focus or evidence_order)}
+    focused = set(focus)
     candidates = []
     for row in facts:
         roles = [tag.partition(":")[2].strip() for tag in row.data.get("tags", [])
@@ -258,6 +259,8 @@ def relevant_claims(facts, requirements, evidence_order=(), *, job_title=""):
         if roles and not scoped:
             continue
         refs = set(row.data.get("evidence_ids", [])) if row.kind == "bullet" else {row.id}
+        if focused and not refs & focused:
+            continue
         score = sum(ranked.get(ref, 0) for ref in refs)
         if score and refs <= revisions.keys():
             rank = min(order.get(ref, len(order)) for ref in refs)
@@ -288,6 +291,11 @@ def relevant_claims(facts, requirements, evidence_order=(), *, job_title=""):
             if len(selected) == 24:
                 break
     return selected
+
+
+def covers_evidence(claims, requirements):
+    included = {ref for claim in claims for ref in claim["evidence_ids"]}
+    return all(included & required for required in requirements)
 
 
 def generate_once(engine, compiler: ResumeCompiler, threshold: int, *, fixture_only=False):
@@ -373,12 +381,21 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int, *, fixture_o
         )).mappings().all()
         claims = relevant_claims(
             facts, match.data["requirements"], match.data.get("resume_evidence_order", []),
-            job_title=match.job_title or "",
+            job_title=match.job_title or "", focus=match.data.get("resume_focus", []),
         )
+        mandatory = [
+            set(item["evidence_ids"]) for item in match.data["requirements"]
+            if item.get("priority") == "mandatory" and item["evidence_ids"]
+        ]
+        if match.data.get("resume_focus") and not covers_evidence(claims, mandatory):
+            claims = relevant_claims(
+                facts, match.data["requirements"], match.data.get("resume_evidence_order", []),
+                job_title=match.job_title or "",
+            )
 
     try:
         for count in dict.fromkeys((len(claims), len(claims) * 2 // 3, len(claims) // 3, 1)):
-            if not 1 <= count <= len(claims):
+            if not 1 <= count <= len(claims) or not covers_evidence(claims[:count], mandatory):
                 continue
             try:
                 tex, pdf = compiler.compile_resume(profile, claims[:count])
@@ -387,7 +404,7 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int, *, fixture_o
                 if str(error) != "Résumé exceeds the configured page limit" or count == 1:
                     raise
         else:
-            raise ValueError("No verified claims can be rendered")
+            raise ValueError("No résumé can be rendered with all mandatory evidence")
         state = {
             "template": TEMPLATE, "tex": tex, "pdf": b64encode(pdf).decode("ascii"),
             "tex_sha256": sha256(tex.encode()).hexdigest(), "pdf_sha256": sha256(pdf).hexdigest(),

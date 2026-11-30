@@ -2,15 +2,18 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 
+from career_agent.ai_budget import daily_usage, monthly_usage
 from career_agent.discovery import sources, stamp
 from career_agent.matching import assessments
 from career_agent.storage import applications, events, outbox, transaction
 
 
-def write_heartbeat(engine, role, capabilities, now):
+def write_heartbeat(engine, role, capabilities, now, *, ai_limits=None):
     ident = "heartbeat:" + role
     with transaction(engine) as conn:
         data = {"role": role, "capabilities": capabilities, "seen_at": stamp(now)}
+        if ai_limits is not None:
+            data["ai_limits"] = ai_limits
         updated = conn.execute(outbox.update().where(outbox.c.id == ident).values(data=data))
         if not updated.rowcount:
             conn.execute(outbox.insert().values(id=ident, status="heartbeat", data=data))
@@ -34,9 +37,15 @@ def operation_status(conn, now):
     )).scalar_one()
     day = now.date().isoformat()
     since = stamp(now.replace(hour=0, minute=0, second=0, microsecond=0))
-    usage = dict(conn.execute(select(outbox.c.id, outbox.c.data).where(
-        outbox.c.id.in_(("match-quota:" + day, "match-cost:" + day[:7])),
-    )).all())
+    quota = conn.execute(select(outbox.c.data).where(
+        outbox.c.id == "match-quota:" + day,
+    )).scalar_one_or_none() or {}
+    month = monthly_usage(conn, day[:7])
+    limits = [row["ai_limits"] for row in workers if row["recent"] and "ai_limits" in row]
+    notification_test = conn.execute(select(outbox.c.status, outbox.c.data).where(
+        outbox.c.data["type"].as_string() == "review_notice",
+        outbox.c.data["kind"].as_string() == "test",
+    ).order_by(outbox.c.id.desc()).limit(1)).first()
     today = dict(conn.execute(select(events.c.kind, func.count()).where(
         events.c.kind.in_(("application.submitted", "application.uncertain",
                            "application.held", "notification.failed")),
@@ -65,9 +74,19 @@ def operation_status(conn, now):
         },
         "hold_reasons": [{"reason": item, "count": count} for item, count in holds],
         "matching": {
-            "calls_today": usage.get("match-quota:" + day, {}).get("calls", 0),
-            "estimated_month_micros": usage.get("match-cost:" + day[:7], {}).get(
-                "estimated_micros", 0,
-            ),
+            "calls_today": quota.get("calls", 0),
+            "estimated_month_micros": month["estimated_micros"],
         },
+        "ai_budget": {
+            **month,
+            "today": daily_usage(conn, day),
+            "month_utc": day[:7],
+            "limits": limits[0] if limits and all(item == limits[0] for item in limits) else None,
+            "limits_conflict": bool(limits and any(item != limits[0] for item in limits)),
+        },
+        "notification_test": {
+            "status": notification_test.status,
+            "channel": notification_test.data.get("channel"),
+            "requested_at": notification_test.data["queued_at"],
+        } if notification_test else None,
     }

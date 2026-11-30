@@ -1,5 +1,44 @@
 # Production completion audit
 
+## Evidence-grounded AI drafts
+
+The owner API exercises a production OpenAI structured-output path through
+a local SDK transport fixture. It requests no response storage and sends
+bounded, verified text with eligible experience questions. Synthetic SQLite
+and PostgreSQL coverage checks daily/monthly accounting, unsupported evidence
+references, disabled configuration and a fact retirement during the call.
+A completed draft retains its citations and remains a manual application
+package. A separately authorized paid provider verification remains open.
+
+## Local deployment and acceptance 2026-11-30
+
+Docker Engine 28.3.3 and standalone Compose 2.40.3 on Rancher Desktop
+ran the application's PostgreSQL, migrations, dashboard, TeX spool and
+networkless Chromium broker. A fresh controlled project produced one
+synthetic receipt. In a separate project, API readiness returned 503
+while PostgreSQL was stopped and recovered with the same review deadline
+after PostgreSQL, Chromium and the worker restarted. The actual 24-hour
+receipt remains pending. Results apply to the synthetic deployment.
+The hardened non-root API, workers and web services passed a fresh controlled
+receipt with read-only root filesystems and shared private spool volumes.
+Three synthetic résumés rendered and were visually checked, covering
+operations, engineering and graduate careers and both standard and compact
+templates.
+A second source-only directory built and ran the hardened stack with its
+own generated configuration, PostgreSQL volume and loopback ports. The
+dashboard returned 200 and the controlled browser recorded one receipt.
+
+A disposable PostgreSQL run passed the review and matching suites with
+33 tests, including backup restore and concurrent reserves across tasks.
+Two real, read-only SmartRecruiters polls persisted one stable job ID.
+Native tests with Chrome and offline Tectonic passed 65 cases with the
+PostgreSQL backup case skipped in that run. The mobile browser smoke
+showed the AI setup state and a selectable-text PDF preview. The npm
+production audit and Python lockfile audit reported no known advisories
+when run. Gitleaks reported zero matches in the committed main history
+and the current source-only candidate. The synthetic demo's inbox test
+returned a delivered status.
+
 ## Isolated controlled worker and review studio 2026-11-30
 
 The broker integration uses the normal review worker, real Chromium and a
@@ -140,17 +179,17 @@ passed 16 tests with Chrome and the prewarmed Tectonic cache enabled.
 | A04 | PARTIAL | Job, profile and matching configuration changes hold current review. Policy revisions prevent a stale send. Broader evidence and form edit cases remain. |
 | A05 | LIVE_READ_VERIFIED (historical) | Source counts and exact scope in [source support](SOURCE_SUPPORT.md). Live reads were not repeated this session. |
 | A06 | FIXTURE_VERIFIED | Discovery recurrence and lease recovery exercised in `tests/test_discovery.py`. |
-| A07 | PARTIAL | Saved page import, board suggestions, and recurring JobPosting polling of approved employer pages are fixture-verified. Live qualification of a generic source remains. |
+| A07 | PARTIAL | Approved recurring pages preserve board-only suggestions. Explicit opt-in enrolls recognized boards with a per-page cap and provenance. Live qualification of a generic source remains. |
 | A08 | FIXTURE_VERIFIED | Discovery groups equal vacancy keys. Application deduplication covers tracking URLs and employer requisitions, while distinct requisitions sharing a URL stay separate. |
 | A09 | PARTIAL | Dashboard readiness covers initial backfill, age, and unknown publication dates. Closed jobs stop material generation and preparation. Live preflight remains. |
 | A10 | PARTIAL | Alias-aware retrieval, rare-term weighting, and labeled scoring for direct, transferable, partial, missing, and unknown evidence tested. Broader recall evaluation remains. |
 | A11 | FIXTURE_VERIFIED | `tests/test_matching.py` rejects unsupported evidence and material rankings. Full injection/adversarial suite pending. |
 | A12 | BLOCKED | No authorized paid AI configuration for a scoped live smoke. |
-| A13 | PARTIAL | Concurrent matching reservation, reconciliation, and quota exhaustion exercised with a SQLite fixture. Shared budgets across tasks and PostgreSQL concurrency remain. |
+| A13 | PARTIAL | Matching and the paid smoke share daily and monthly reservations. PostgreSQL and SQLite cover concurrent claims, settlement, and day rollover. Additional structured provider tasks remain. |
 | A14 | FIXTURE_VERIFIED | Current synthetic assessment automatically generates a native PDF and preserves history. |
 | A15 | PARTIAL | Native and spool outputs verified locally. Current CI built, booted, and compiled a synthetic PDF through the Compose materials profile. Representative rendered-page and layout acceptance remains. |
 | A16 | PARTIAL | Trusted template escapes values; limits and OS isolation configured. Template imports, hostile TeX and runtime isolation tests pending. |
-| A17 | PARTIAL | Evidence revisions and original wording bound to PDF. Draft letter and exact approved answers exercised in `tests/test_documents.py` and `tests/test_materials.py`. Rewriting and generated screening answers pending. |
+| A17 | PARTIAL | Validated résumé focus and extractive letter and screening drafts use complete verified statements. Strict SDK request, stale-evidence rejection and budget gating are verified locally. Live paid output and free-form rewriting remain open. |
 | A18 | FIXTURE_VERIFIED | The worker prepares the two-page loopback form in Chrome with an exact PDF and approved scoped answer. Staging uses GET requests and a local browser upload. |
 | A19 | PARTIAL | Conditional date fields, allowlisted options, required declarations, invalid uploads, and redirect rejection tested. Broader authentication and challenge cases remain. |
 | A20 | FIXTURE_VERIFIED | Form drift and job closure block the send boundary; manual material versions remain immutable. |
@@ -162,11 +201,11 @@ passed 16 tests with Chrome and the prewarmed Tectonic cache enabled.
 | A26 | INTEGRATION_VERIFIED | SQLite and PostgreSQL exercised preparation lease fencing, review concurrency, and one active intent per application. |
 | A27 | FIXTURE_VERIFIED | Expired sending lease enters uncertain and matches a receipt without another send. |
 | A28 | PARTIAL | Closed and revoked-policy cases tested. Real ATS and requisition identity gates pending. |
-| A29 | PARTIAL | Notification retry, reminder priority under backlog, and the signed-in mobile review passed. Configured SMTP verification remains. |
+| A29 | PARTIAL | Notification retry, reminder priority, mobile review and actual Compose inbox probe passed. Configured SMTP verification remains. |
 | A30 | PARTIAL | Owner-only artifact and material previews, local-origin browser restrictions and escaped TeX. Full release security checks pending. |
-| A31 | PARTIAL | Current CI passed Compose startup and a dashboard smoke check. Restart, queue saturation, and recovery under failure remain unverified. |
+| A31 | PARTIAL | Local Compose readiness recovered after a PostgreSQL outage. Browser and worker restarts preserved the persisted deadline. Release-load queue saturation remains. |
 | A32 | INTEGRATION_VERIFIED | Actual pg_dump and pg_restore preserved a confirmed receipt. Freezing the restored queue prevented replay. |
-| A33 | BLOCKED | The controlled preparation-to-receipt path passed an accelerated clock. A 24-hour unattended run with the release containers and permitted live reads remains. |
+| A33 | IN_PROGRESS | Clean Compose installation passed the controlled approval-to-receipt path. The separate 24-hour controlled run retained its deadline after restart and awaits its receipt. Release acceptance with live provider scope is pending. |
 | A34 | BLOCKED | No permitted real applicant-side preparation target established. |
 | A35 | BLOCKED | No sanctioned live submission target and authorization. |
 | A36 | PARTIAL | Public GitHub `main` matches the MIT-licensed local commit. Independent operator acceptance, release privacy review, and authorization for a formal release remain. |

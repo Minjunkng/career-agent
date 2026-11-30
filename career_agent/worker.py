@@ -77,7 +77,9 @@ def main():
         provider = configured_provider()
         if provider is None:
             parser.error("Configure the OpenAI key, matching model and budget first")
-        print(json.dumps(synthetic_provider_smoke(provider, configured_budget())))
+        print(json.dumps(synthetic_provider_smoke(
+            provider, configured_budget(), database(database_url()),
+        )))
         return
     with (httpx.Client(timeout=15, follow_redirects=False, trust_env=False) as client,
           ExitStack() as resources):
@@ -145,7 +147,13 @@ def main():
             "analysis": provider is not None, "materials": compiler is not None,
             "review": review, "controlled_portal": review and adapter is not None,
             "isolated_browser": review and socket_path is not None,
+            "smtp": sender is not None and sender is not inbox_delivery,
         }
+        ai_limits = {
+            "daily_matching_calls": limit, "matching_concurrency": concurrency,
+            "monthly_limit_micros": budget.monthly_micros,
+            "daily_limit_micros": budget.daily_micros,
+        } if budget else None
         last_heartbeat = float("-inf")
         config_registered = False
         stopping = Event()
@@ -162,7 +170,7 @@ def main():
                     activate_match_config(engine, provider, bool(controlled))
                     config_registered = True
                 if time.monotonic() - last_heartbeat >= 30:
-                    write_heartbeat(engine, args.role, capabilities, now_utc())
+                    write_heartbeat(engine, args.role, capabilities, now_utc(), ai_limits=ai_limits)
                     last_heartbeat = time.monotonic()
                 if review and not stopping.is_set():
                     worked |= review_once(engine, settings.mode, sender, adapter, browser)

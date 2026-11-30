@@ -1,7 +1,13 @@
+import json
 from datetime import date
 from types import SimpleNamespace
 
+import httpx
+from openai import OpenAI
+
+from career_agent.drafting import DraftSelection
 from career_agent.knowledge import Profile
+from career_agent.matching import OpenAIProvider
 from career_agent.materials import PreviewRequest, ScreeningQuestion, plan_answer, preview_package
 
 
@@ -58,3 +64,42 @@ def test_screening_preview_quotes_current_evidence_and_preserves_sensitive_holds
     draft, held = result["answers"]
     assert draft["status"] == "draft_for_review" and draft["value"] == "Built SQL reports."
     assert held["status"] == "held"
+
+
+def test_openai_sdk_sends_strict_draft_schema_without_storage():
+    def exchange(request):
+        body = json.loads(request.content)
+        assert request.url.path == "/v1/responses" and request.method == "POST"
+        assert body["store"] is False and body["max_output_tokens"] == 1800
+        assert body["text"]["format"]["name"] == "DraftSelection"
+        assert body["text"]["format"]["strict"] is True
+        assert json.loads(body["input"]) == {"claims": [{"index": 0, "text": "Used SQL."}]}
+        return httpx.Response(200, json={
+            "id": "response_fixture", "object": "response", "status": "completed",
+            "model": "fixture-model", "created_at": 0,
+            "output": [{
+                "id": "message_fixture", "type": "message", "role": "assistant",
+                "status": "completed", "content": [{
+                    "type": "output_text", "annotations": [],
+                    "text": '{"letter_claim_indices":[0],"answers":[]}',
+                }],
+            }],
+            "usage": {
+                "input_tokens": 12, "output_tokens": 8, "total_tokens": 20,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        })
+
+    provider = OpenAIProvider("synthetic", "fixture-model")
+    provider.client.close()
+    with OpenAI(api_key="synthetic", http_client=httpx.Client(
+        transport=httpx.MockTransport(exchange),
+    )) as client:
+        provider.client = client
+        selections, usage = provider.structured(
+            instructions="Choose existing evidence.", text_format=DraftSelection,
+            payload={"claims": [{"index": 0, "text": "Used SQL."}]}, max_output_tokens=1800,
+        )
+    assert selections.letter_claim_indices == [0]
+    assert usage == {"input_tokens": 12, "output_tokens": 8}

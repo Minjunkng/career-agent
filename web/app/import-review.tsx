@@ -5,7 +5,7 @@ import { useState } from "react";
 type Batch = { id: string; format: string; created_at: string; records: number };
 type Entry = {
   position: number;
-  source: { text: string; page?: number | null; line?: number; heading?: { text: string };
+  source: { text: string; page?: number | null; column?: number; line?: number; heading?: { text: string };
     latex_source?: string };
   record: { id: string; title: string; text: string; state: string; revision: number; organization?: string };
   suggestions: { kind: string; id: string; title: string }[];
@@ -81,7 +81,8 @@ export default function ImportReview({ request, onSaved }: {
         <legend className="px-1 font-semibold">{record.title} · {record.state}</legend>
         <div className="grid gap-3 sm:grid-cols-2">
           <div><h3 className="font-semibold">Original segment {position}
-            {source.page != null && " · page " + source.page}</h3>
+            {source.page != null && " · page " + source.page}
+            {source.column && " · column " + source.column}</h3>
             {source.heading && <p className="text-sm">Section · {source.heading.text}</p>}
             <p className="whitespace-pre-wrap break-words">{source.latex_source ?? source.text}</p></div>
           <div><h3 className="font-semibold">Current record</h3>

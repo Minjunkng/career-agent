@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from hashlib import sha256
 from typing import Annotated
@@ -63,14 +64,7 @@ def preview_answer(question, job, bank, evidence, today, claims):
     resolved = plan_answer(question, job, bank, evidence, today)
     if resolved["status"] != "held":
         return resolved
-    inquiry = normalized_question(question.question)
-    for prefix in ("describe your experience with ", "tell us about your experience with ",
-                   "what experience do you have with "):
-        if inquiry.startswith(prefix):
-            subject = terms(inquiry.removeprefix(prefix))
-            break
-    else:
-        return resolved
+    subject = screening_subject(question.question)
     if not subject:
         return resolved
     for claim in claims:
@@ -83,6 +77,35 @@ def preview_answer(question, job, bank, evidence, today, claims):
     return resolved
 
 
+def screening_subject(question):
+    inquiry = normalized_question(question)
+    if re.search(
+        r"\b(?:authori[sz]\w*|citizen\w*|visa\w*|sponsor\w*|salary|compensation|"
+        r"disabilit\w*|demographic\w*|clearance|gender|religion|race|ethnicity|"
+        r"criminal|conviction|consent|attest\w*|medical|health|age|veteran\w*)\b",
+        inquiry,
+    ):
+        return set()
+    for prefix in ("describe your experience with ", "tell us about your experience with ",
+                   "what experience do you have with ", "describe a project using ",
+                   "tell us about a project using "):
+        if inquiry.startswith(prefix):
+            return terms(inquiry.removeprefix(prefix))
+    return set()
+
+
+def draft_letter(profile, job, claims):
+    opening = (
+        f"Dear {job['employer']} hiring team,\n\n"
+        f"I am applying for the {job['title']} position. The following experience "
+        "is relevant to the requirements listed in the posting:\n\n"
+    )
+    body = "\n\n".join(claim["text"] for claim in claims)
+    content = opening + body + f"\n\nThank you for your consideration.\n\n{profile.name}"
+    return {"text": content, "status": "draft", "claim_ids": [item["id"] for item in claims],
+            "sha256": sha256(content.encode()).hexdigest()}
+
+
 def preview_package(request, artifact, profile, job, bank, evidence, today):
     letter = None
     claims = artifact["verified_claims"]
@@ -92,17 +115,7 @@ def preview_package(request, artifact, profile, job, bank, evidence, today):
             (ranks.get(ref, len(ranks)) for ref in claim.get("evidence_ids", [])),
             default=len(ranks),
         ))[:3]
-        opening = (
-            f"Dear {job['employer']} hiring team,\n\n"
-            f"I am applying for the {job['title']} position. The following experience "
-            "is relevant to the requirements listed in the posting:\n\n"
-        )
-        body = "\n\n".join(claim["text"] for claim in selected)
-        content = opening + body + f"\n\nThank you for your consideration.\n\n{profile.name}"
-        letter = {
-            "text": content, "status": "draft", "claim_ids": [item["id"] for item in selected],
-            "sha256": sha256(content.encode()).hexdigest(),
-        }
+        letter = draft_letter(profile, job, selected)
     return {
         "cover_letter": letter,
         "answers": [preview_answer(field, job, bank, evidence, today, claims)

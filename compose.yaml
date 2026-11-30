@@ -1,3 +1,10 @@
+x-app-isolation: &app_isolation
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:size=64m,mode=1777,nosuid,nodev
+
 services:
   db:
     image: postgres:17
@@ -14,6 +21,7 @@ services:
       timeout: 3s
       retries: 10
   migrate:
+    <<: *app_isolation
     build: .
     environment: &database_environment
       PGHOST: db
@@ -26,34 +34,49 @@ services:
       db:
         condition: service_healthy
   api:
+    <<: *app_isolation
     build: .
     restart: unless-stopped
     environment:
       <<: *database_environment
       CAREER_AGENT_MODE: ${CAREER_AGENT_MODE:-demo}
       CAREER_AGENT_OWNER_TOKEN: ${CAREER_AGENT_OWNER_TOKEN:-}
+      CAREER_AGENT_AI_DRAFTS_ENABLED: ${CAREER_AGENT_AI_DRAFTS_ENABLED:-0}
+      OPENAI_API_KEY: ${CAREER_AGENT_DRAFT_OPENAI_API_KEY:-}
+      CAREER_AGENT_MATCH_MODEL: ${CAREER_AGENT_MATCH_MODEL:-}
+      CAREER_AGENT_AI_MONTHLY_USD: ${CAREER_AGENT_AI_MONTHLY_USD:-}
+      CAREER_AGENT_AI_DAILY_USD: ${CAREER_AGENT_AI_DAILY_USD:-}
+      CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION:-}
+      CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${CAREER_AGENT_API_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=2).close()"]
       interval: 5s
       timeout: 3s
       retries: 10
   web:
+    <<: *app_isolation
     build: ./web
     restart: unless-stopped
     environment:
       API_BASE_URL: http://api:8000
       NEXT_TELEMETRY_DISABLED: "1"
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${CAREER_AGENT_WEB_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   worker:
+    <<: *app_isolation
     build: .
     stop_grace_period: 90s
     restart: unless-stopped
@@ -66,6 +89,7 @@ services:
       api:
         condition: service_healthy
   analysis-worker:
+    <<: *app_isolation
     build: .
     stop_grace_period: 90s
     restart: unless-stopped
@@ -76,6 +100,7 @@ services:
       CAREER_AGENT_MATCH_DAILY_LIMIT: ${CAREER_AGENT_MATCH_DAILY_LIMIT:-0}
       CAREER_AGENT_MATCH_CONCURRENCY: ${CAREER_AGENT_MATCH_CONCURRENCY:-1}
       CAREER_AGENT_AI_MONTHLY_USD: ${CAREER_AGENT_AI_MONTHLY_USD:-}
+      CAREER_AGENT_AI_DAILY_USD: ${CAREER_AGENT_AI_DAILY_USD:-}
       CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION:-}
       CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION:-}
     command: ["python", "-m", "career_agent.worker", "--role", "analysis"]
@@ -83,6 +108,7 @@ services:
       api:
         condition: service_healthy
   review-worker:
+    <<: *app_isolation
     build: .
     stop_grace_period: 90s
     restart: unless-stopped
@@ -121,6 +147,7 @@ services:
       timeout: 3s
       retries: 6
   materials-worker:
+    <<: *app_isolation
     profiles: ["materials"]
     stop_grace_period: 90s
     build: .
@@ -180,6 +207,7 @@ services:
       timeout: 3s
       retries: 10
   controlled-seed:
+    <<: *app_isolation
     profiles: ["controlled"]
     build: .
     environment: &controlled_environment
@@ -191,8 +219,10 @@ services:
       migrate:
         condition: service_completed_successfully
   controlled-worker:
+    <<: *app_isolation
     profiles: ["controlled"]
     build: .
+    restart: unless-stopped
     stop_grace_period: 90s
     environment:
       <<: *controlled_environment
@@ -201,6 +231,7 @@ services:
     volumes:
       - browser-relay:/relay
       - tex-spool:/spool
+    group_add: ["65532"]
     depends_on:
       controlled-seed:
         condition: service_completed_successfully

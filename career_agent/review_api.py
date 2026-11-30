@@ -5,6 +5,14 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from career_agent.documents import artifacts
+from career_agent.drafting import (
+    DraftBudgetExhausted,
+    DraftUnavailable,
+    configured_drafting,
+    drafts_enabled,
+    select_drafts,
+)
 from career_agent.knowledge import Profile, profile_row, records
 from career_agent.materials import PreviewRequest, Question, normalized_question, preview_package
 from career_agent.preparation import requeue_controlled
@@ -57,6 +65,39 @@ class ManualMaterials(PreviewRequest):
     artifact_id: str
     cover_letter_text: str | None = Field(default=None, max_length=12000)
     edited_answers: list[ManualAnswer] = Field(default_factory=list, max_length=30)
+    use_ai: bool = False
+
+
+def manual_artifact(conn, ident, body):
+    row = application(conn, ident)
+    if not row or row.data["version"] != body.version:
+        raise ReviewConflict("The application changed")
+    if row.status not in {"manual", "held"} or (
+        snapshot(conn, row.data["snapshot_id"])["adapter"] != "manual"
+    ):
+        raise ReviewConflict("Only manual handoffs can be revised here")
+    artifact = current_artifact(conn, body.artifact_id)
+    if artifact.job_id != row.job_id:
+        raise ReviewConflict("The résumé belongs to a different job")
+    return artifact
+
+
+def owner_edits(body, package):
+    questions = {normalized_question(field.question): field for field in body.questions}
+    edits = {normalized_question(field.question): field.value.strip()
+             for field in body.edited_answers}
+    if (len(edits) != len(body.edited_answers) or len(questions) != len(body.questions)
+            or any(key not in questions or not value or len(value) > questions[key].max_length
+                   for key, value in edits.items())):
+        raise ReviewConflict("Each edited answer must fit a unique listed question")
+    if body.cover_letter_text and (letter := body.cover_letter_text.strip()):
+        package["cover_letter"] = {"text": letter, "status": "owner_edit",
+                                   "sha256": sha256(letter.encode()).hexdigest()}
+    for index, answer in enumerate(package["answers"]):
+        key = normalized_question(answer["question"])
+        if key in edits:
+            package["answers"][index] = {"question": answer["question"],
+                                         "status": "owner_edit", "value": edits[key]}
 
 
 def review_router(owner, mode):
@@ -81,9 +122,14 @@ def review_router(owner, mode):
             row = application(conn, ident)
             if not row:
                 raise HTTPException(404, "Application not found")
+            frozen = snapshot(conn, row.data["snapshot_id"])
+            evidence = conn.execute(select(artifacts.c.data["verified_claims"]).where(
+                artifacts.c.id == frozen["artifact_id"], artifacts.c.job_id == row.job_id,
+                artifacts.c.data["pdf_sha256"].as_string() == frozen["pdf_sha256"],
+            )).scalar_one_or_none() or []
             return {
                 "id": row.id, "job_id": row.job_id, "status": row.status, **row.data,
-                "snapshot": snapshot(conn, row.data["snapshot_id"]),
+                "snapshot": frozen, "resume_evidence": evidence,
             }
 
     @router.post("/applications/{ident}/decision")
@@ -100,50 +146,44 @@ def review_router(owner, mode):
 
     @router.post("/applications/{ident}/materials")
     def revise_manual_materials(ident: str, body: ManualMaterials):
+        engine = database(database_url())
         try:
-            with transaction(database(database_url())) as conn:
-                row = application(conn, ident)
-                if not row or row.data["version"] != body.version:
-                    raise ReviewConflict("The application changed")
-                if row.status not in {"manual", "held"} or (
-                    snapshot(conn, row.data["snapshot_id"])["adapter"] != "manual"
-                ):
-                    raise ReviewConflict("Only manual handoffs can be revised here")
-                artifact = current_artifact(conn, body.artifact_id)
-                if artifact.job_id != row.job_id:
-                    raise ReviewConflict("The résumé belongs to a different job")
+            with transaction(engine) as conn:
+                artifact = manual_artifact(conn, ident, body)
                 profile = Profile.model_validate(profile_row(conn).data)
                 verified = conn.execute(select(records).where(
                     records.c.profile_id == 1, records.c.state == "verified",
                 )).mappings().all()
-                now = now_utc()
+                day = now_utc().date()
+                evidence = {fact.id: fact.revision for fact in verified
+                            if fact.kind not in {"bullet", "answer"}}
                 package = preview_package(
                     body, artifact.data, profile, artifact.posting,
                     [fact for fact in verified if fact.kind == "answer"],
-                    {fact.id: fact.revision for fact in verified
-                     if fact.kind not in {"bullet", "answer"}},
-                    now.date(),
+                    evidence, day,
                 )
-                questions = {normalized_question(field.question): field for field in body.questions}
-                edits = {normalized_question(field.question): field.value.strip()
-                         for field in body.edited_answers}
-                if (len(edits) != len(body.edited_answers) or len(questions) != len(body.questions)
-                        or any(key not in questions or not value
-                               or len(value) > questions[key].max_length
-                               for key, value in edits.items())):
-                    raise ReviewConflict("Each edited answer must fit a unique listed question")
-                if body.cover_letter_text and (letter := body.cover_letter_text.strip()):
-                    package["cover_letter"] = {"text": letter, "status": "owner_edit",
-                                               "sha256": sha256(letter.encode()).hexdigest()}
-                for index, answer in enumerate(package["answers"]):
-                    key = normalized_question(answer["question"])
-                    if key in edits:
-                        package["answers"][index] = {"question": answer["question"],
-                                                     "status": "owner_edit", "value": edits[key]}
+                owner_edits(body, package)
+                if not body.use_ai:
+                    stage(conn, body.artifact_id, now_utc(), materials=package)
+                    return {"id": ident, "status": "manual"}
+            provider, budget = configured_drafting(mode)
+            select_drafts(
+                engine, provider, budget, package, body.questions, profile, artifact.posting,
+                evidence,
+            )
+            with transaction(engine) as conn:
+                manual_artifact(conn, ident, body)
+                now = now_utc()
+                if now.date() != day:
+                    raise ReviewConflict("Retry to recheck screening answer expiry")
                 stage(conn, body.artifact_id, now, materials=package)
-                return {"id": ident, "status": "manual"}
+            return {"id": ident, "status": "manual"}
         except ReviewConflict as error:
             raise HTTPException(409, str(error)) from None
+        except DraftBudgetExhausted as error:
+            raise HTTPException(429, str(error)) from None
+        except DraftUnavailable as error:
+            raise HTTPException(503, str(error)) from None
 
     @router.post("/applications/{ident}/prepare")
     def prepare_again(ident: str, body: PrepareAgain):
@@ -204,6 +244,7 @@ def review_router(owner, mode):
     def read_operations(response: Response):
         response.headers["Cache-Control"] = "no-store"
         with database(database_url()).connect() as conn:
-            return operation_status(conn, now_utc())
+            status = operation_status(conn, now_utc())
+            return {**status, "ai_drafting_enabled": drafts_enabled(mode)}
 
     return router

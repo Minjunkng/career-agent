@@ -4,6 +4,96 @@
 [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) supplies supporting
 requirements. See [the audit](AUDIT.md) for release gate evidence.
 
+## Evidence-grounded AI drafts
+
+- P3.1/P4.2. The structured matching response can select a focused résumé
+  subset. Unsupported evidence IDs and a focus that omits a supported
+  mandatory requirement fail validation. Page fitting preserves mandatory
+  coverage, and the existing compiler renders verified wording.
+- P4.6/P4.8. Live dry-run installations can opt into a manual AI draft action
+  in application review. The provider selects whole verified statements
+  for a cover letter and eligible experience questions. The server assembles
+  the drafts, records their source and model, retains approved answers and
+  owner edits, and archives each package in a new manual snapshot.
+- The same daily and monthly budgets cover drafting and matching. The API
+  keeps the workspace lock free during the model call and revalidates the
+  application, current artifact and answer-expiry date before saving.
+- Verification used synthetic tests for budget rejection, fabricated IDs,
+  stale evidence and disabled configuration. The installed OpenAI SDK also
+  sent and parsed the strict Responses API schema through a local HTTP
+  fixture. Paid provider verification remains open.
+- Full native suite passed 72 tests with the PostgreSQL-only backup test
+  skipped. Six focused drafting and budget tests passed on PostgreSQL.
+  Ruff, TypeScript and the Compose production build passed. The local
+  dashboard returned 200 with paid drafting disabled.
+
+## Local deployment and acceptance 2026-11-30
+
+- P1.2/P1.5/P7.1. Restored the saved PDF reading-order work on top of the
+  current importer. The private preview supports document order, visual rows
+  and left-first two-column text with page, line and column provenance.
+  Onboarding shows AI limits and reservations and reports notification test
+  delivery through the existing outbox.
+- P2.4. Restored bounded SmartRecruiters public board reads. Twice running
+  the real discovery function with a due source on disposable PostgreSQL
+  preserved a single posting without duplication.
+- P2.2/P2.3. Approved employer pages now retain suggestions for recognized
+  public boards. Explicit automatic enrollment is bounded and records page
+  provenance. Board-only pages work without closing previous inventory.
+- P3.6. Matching and the explicit paid smoke share daily and monthly cost
+  reservations. Costs reconcile once against reported usage, and a call
+  without reported usage keeps its estimate allocated. The new ledger
+  carries forward legacy monthly spend. A shared PostgreSQL workspace lock
+  prevents two tasks from exceeding the same allowance.
+- P6/P7.2. Review details show persisted deadline, time remaining, notice
+  status and verified claim text from the artifact identified by the snapshot
+  checksum. The exact reviewed bytes and the historical snapshot remain
+  available as before.
+- P8.1/P8.3. Started the local Rancher Desktop Moby/Compose stack,
+  verified a private pre-upgrade dump, migrated the existing dashboard to
+  `0009_retry_void_intents`, and kept its original localhost ports.
+  A fresh Compose project completed the full synthetic workflow through one
+  confirmed receipt. A separate real-time synthetic review kept the same
+  deadline across a PostgreSQL interruption and browser/worker restarts.
+- Standard API, migration, worker and web services now run as non-root on
+  read-only filesystems. The controlled worker gets only the supplementary
+  group needed for the shared browser socket. The hardened configuration
+  completed a fresh synthetic receipt from a separate Compose project.
+- P9.5. A separate installation directory copied only repository source
+  files. Its Docker build started on fresh volumes with a generated demo
+  configuration and completed a synthetic receipt. The dashboard returned
+  200. Independent operator acceptance remains open.
+- P8.7. The elapsed-time run started November 30 at 14:30 Toronto time and
+  remains due December 1 at 14:30. A local monitor checks for its confirmed
+  receipt at expiry. This gate stays pending until the receipt is observed.
+- Verification included a 65-pass native suite with one PostgreSQL-only
+  backup case skipped, a 33-pass PostgreSQL and matching run including
+  backup restoration, the mobile Chrome smoke, Ruff, production build,
+  TypeScript, `pip check`, and npm/Python dependency advisories.
+  Gitleaks found no matches in tracked main history or the current
+  source-only candidate. The running synthetic demo delivered an inbox test.
+- Further local work includes broader structured provider tasks and
+  source discovery, release security acceptance, and independent operator
+  testing. Paid live AI, permitted real applicant-side workflows, and
+  optional SMTP verification remain external gates.
+
+## Main reconciliation and remaining work 2026-11-30
+
+- Fast-forwarded `main` from `fcad7fe` to `08e3291`. Local tracked edits
+  overlapped upstream and remain in autostash `77002b9`. The untracked résumé
+  importer was preserved in the ignored runtime directory. Review that
+  work selectively against the upstream import and notification features.
+- Native pytest with Chrome and Tectonic passed 61 tests with the
+  PostgreSQL-only backup case skipped. Ruff and frontend type checking passed.
+  Alembic reports a single head, `0009_retry_void_intents`.
+- Next local slice combines shared AI task budgets, owner-visible limits and
+  usage, and PostgreSQL reservation tests. Follow with import and discovery
+  coverage, remaining material and review acceptance, then deployment recovery,
+  24-hour controlled acceptance and independent installation.
+- Actual paid AI and real applicant-side preparation and submission still
+  require authorized external scope. External SMTP acceptance applies when
+  that channel is selected.
+
 ## Isolated worker and review studio 2026-11-30
 
 - P5.1/P8.1. The controlled worker can delegate browser operations to a

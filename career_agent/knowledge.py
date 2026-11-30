@@ -26,6 +26,7 @@ from sqlalchemy import (
     select,
 )
 
+from career_agent.resume_import import pdf_segments
 from career_agent.storage import database, database_url, jobs, metadata, outbox, transaction
 
 profiles = Table(
@@ -214,6 +215,7 @@ class ResumeText(BaseModel):
 
 class ResumePDF(BaseModel):
     encoded: str = Field(min_length=1, max_length=2_800_000)
+    reading_order: Literal["document", "visual", "columns"] = "document"
 
 
 class ImportDecision(BaseModel):
@@ -389,7 +391,12 @@ def import_resume_entries(segments, provenance):
     heading = None
     role = organization = None
     entries = []
+    previous_column = None
     for segment in segments:
+        column = (segment["page"], segment["column"]) if "column" in segment else None
+        if column != previous_column:
+            kind, heading, role, organization = "experience", None, None, None
+            previous_column = column
         line = segment["text"].strip()
         section = IMPORT_SECTIONS.get(line.rstrip(":").casefold())
         if section:
@@ -572,13 +579,8 @@ def knowledge_router(owner):
                 source_ids=payload.source_ids,
             )
 
-    def import_resume_drafts(pages, format, source_hash, provenance):
-        segments = [
-            {"page": page if format == "pdf" else None, "line": line_number, "text": line}
-            for page, text in enumerate(pages, 1)
-            for line_number, line in enumerate(text.splitlines(), 1) if line.strip()
-        ]
-        if sum(map(len, pages)) > 80000 or len(segments) > 200 or any(
+    def resume_entries(segments, provenance):
+        if len(segments) > 200 or any(
             len(segment["text"]) > 16000 for segment in segments
         ):
             raise HTTPException(422, "Split the résumé into smaller batches")
@@ -587,15 +589,17 @@ def knowledge_router(owner):
         entries = import_resume_entries(segments, provenance)
         if not entries:
             raise HTTPException(422, "No career records were found below the section headings")
-        with transaction(database(database_url())) as conn:
-            return save_import(conn, format, source_hash, entries)
+        return entries
 
     @router.post("/imports/resume-text", status_code=201)
     def import_resume(payload: ResumeText):
-        return import_resume_drafts(
-            [payload.text], "text", sha256(payload.text.encode()).hexdigest(),
-            "Owner-imported résumé text",
-        )
+        segments = [
+            {"page": None, "line": number, "text": line}
+            for number, line in enumerate(payload.text.splitlines(), 1) if line.strip()
+        ]
+        entries = resume_entries(segments, "Owner-imported résumé text")
+        with transaction(database(database_url())) as conn:
+            return save_import(conn, "text", sha256(payload.text.encode()).hexdigest(), entries)
 
     @router.post("/imports/resume-latex", status_code=201)
     def import_latex(payload: ResumeText):
@@ -608,8 +612,7 @@ def knowledge_router(owner):
         with transaction(database(database_url())) as conn:
             return save_import(conn, "latex", sha256(payload.text.encode()).hexdigest(), entries)
 
-    @router.post("/imports/resume-pdf", status_code=201)
-    def import_pdf(payload: ResumePDF):
+    def read_pdf(payload):
         try:
             content = b64decode(payload.encoded, validate=True)
             if len(content) > 2_000_000 or not content.startswith(b"%PDF-"):
@@ -617,11 +620,27 @@ def knowledge_router(owner):
             reader = PdfReader(BytesIO(content), strict=True)
             if reader.is_encrypted or len(reader.pages) > 20:
                 raise ValueError
-            pages = [page.extract_text() for page in reader.pages]
+            mode = "plain" if payload.reading_order == "document" else "layout"
+            pages = [page.extract_text(extraction_mode=mode) for page in reader.pages]
         except (Base64Error, PdfReadError, ValueError, RecursionError):
             raise HTTPException(422, "Upload a readable, unencrypted PDF under 2 MB and 20 pages")
-        return import_resume_drafts(
-            pages, "pdf", sha256(content).hexdigest(), "Owner-imported résumé PDF",
-        )
+        if sum(map(len, pages)) > 80000:
+            raise HTTPException(422, "Split the résumé into smaller batches")
+        try:
+            segments = pdf_segments(pages, columns=payload.reading_order == "columns")
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        return sha256(content).hexdigest(), resume_entries(segments, "Owner-imported résumé PDF")
+
+    @router.post("/imports/resume-pdf/preview")
+    def preview_pdf(payload: ResumePDF):
+        _, entries = read_pdf(payload)
+        return [{"record": fact, "source": source} for fact, source in entries]
+
+    @router.post("/imports/resume-pdf", status_code=201)
+    def import_pdf(payload: ResumePDF):
+        source_hash, entries = read_pdf(payload)
+        with transaction(database(database_url())) as conn:
+            return save_import(conn, "pdf", source_hash, entries)
 
     return router

@@ -239,3 +239,67 @@ def test_career_page_rejects_private_or_mixed_dns_answers(monkeypatch):
     ])
     with pytest.raises(ValueError, match="public addresses"):
         career_pages.public_address("employer.example")
+
+
+def test_approved_page_can_suggest_or_enroll_board_only_links(tmp_path, monkeypatch):
+    url = f"sqlite:///{(tmp_path / 'board-links.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    command.upgrade(Config("alembic.ini"), "head")
+    page = "https://employer.example/careers"
+    monkeypatch.setattr("career_agent.discovery.fetch_career_page", lambda _: (
+        '<a href="https://jobs.lever.co/fixture">Published board</a>'
+        '<a href="https://unrecognized.example/fixture">Unrecognized portal</a>'
+    ))
+    engine = database(url)
+    config = {
+        "board": page, "adapter": "career_page", "employer": "Example",
+        "page_polling_permitted": True,
+    }
+    owner = "synthetic-board-discovery-token"
+    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", owner)),
+                        headers={"Authorization": f"Bearer {owner}"})
+    assert client.put("/api/sources", json=config).status_code == 200
+    assert poll_once(engine, None)
+    [page_row] = client.get("/api/sources").json()
+    assert page_row["health"]["count"] == 0
+    [suggestion] = page_row["health"]["suggested_boards"]
+    assert (suggestion["adapter"], suggestion["board"]) == ("lever", "fixture")
+
+    assert client.put("/api/sources", json={
+        **config, "auto_enroll_public_boards": True,
+    }).status_code == 200
+    assert poll_once(engine, None)
+    rows = {row["id"]: row for row in client.get("/api/sources").json()}
+    assert rows["lever:fixture"]["discovered_from"] == page
+    assert len(rows) == 2
+
+
+def test_smartrecruiters_pages_and_fetches_fixed_host_details():
+    source = Source.model_validate({
+        "board": "https://careers.smartrecruiters.com/Example", "employer": "Example",
+    })
+    assert source.adapter == "smartrecruiters"
+
+    def feed(request):
+        assert request.url.host == "api.smartrecruiters.com"
+        base = "/v1/companies/Example/postings"
+        if request.url.path == base:
+            assert request.url.params["destination"] == "PUBLIC"
+            offset = int(request.url.params["offset"])
+            return httpx.Response(200, json={
+                "offset": offset, "totalFound": 2,
+                "content": [{"id": str(offset + 1), "ref": "https://example.invalid/ignored"}],
+            })
+        ident = request.url.path.removeprefix(base + "/")
+        return httpx.Response(200, json={
+            "id": ident, "name": "Analyst", "active": True,
+            "postingUrl": "https://jobs.smartrecruiters.com/Example/" + ident,
+            "location": {"city": "Example City", "remote": True},
+            "jobAd": {"sections": {"jobDescription": {"text": "<p>SQL reporting</p>"}}},
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(feed)) as client:
+        result = discover(source, client)
+    assert set(result) == {"1", "2"}
+    assert result["1"]["description"] == "SQL reporting"
+    assert result["1"]["work_mode"] == "remote"

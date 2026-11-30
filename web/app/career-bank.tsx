@@ -23,7 +23,8 @@ type RecordView = Fact & { id: string; revision: number; state: string };
 type Bank = { profile: Profile; revision: number; records: RecordView[] };
 type SourceConfig = { adapter: string; board: string; employer: string; interval: number;
   enabled: boolean; page_url?: string };
-type SourceView = { id: string; config: SourceConfig; next_poll: string; health: { count?: number; last_success?: string; error?: string } };
+type SourceView = { id: string; config: SourceConfig; next_poll: string; discovered_from?: string;
+  health: { count?: number; last_success?: string; error?: string; suggested_boards?: SourceConfig[] } };
 type JobView = { id: string; title: string; employer: string; location: string | null; url: string;
   open: boolean; published_at?: string; first_seen?: string; application_readiness: string; source_count: number };
 type AssessmentView = { status: string; error: string | null; job_version?: number;
@@ -57,6 +58,9 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
   const [offset, setOffset] = useState(0);
   const [assessment, setAssessment] = useState<{ id: string; result: AssessmentView } | null>(null);
   const [importFormat, setImportFormat] = useState("text");
+  const [pdfPreview, setPdfPreview] = useState<{
+    record: Fact; source: { page: number; column?: number; line: number };
+  }[] | null>(null);
   const [resume, setResume] = useState<{ id: string; pdf: string; tex: string } | null>(null);
 
   useEffect(() => () => { if (resume) URL.revokeObjectURL(resume.pdf); }, [resume]);
@@ -108,7 +112,8 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     const values = Object.fromEntries(new FormData(form));
     void run(async () => {
       await request("sources", "PUT", { ...values, interval: Number(values.interval), enabled: true,
-        page_polling_permitted: values.page_polling_permitted === "on" });
+        page_polling_permitted: values.page_polling_permitted === "on",
+        auto_enroll_public_boards: values.auto_enroll_public_boards === "on" });
       form.reset();
       setBoardProvider("greenhouse");
       await loadDiscovery(0);
@@ -198,6 +203,20 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     }, "Draft saved. Review it before verifying.");
   }
 
+  async function pdfImportData(values: FormData) {
+    const file = values.get("pdf");
+    if (!(file instanceof File) || !file.size || file.size > 2_000_000) {
+      throw new Error("Select a PDF smaller than 2 MB.");
+    }
+    const encoded = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+      reader.onerror = () => reject(new Error("Could not read the PDF."));
+      reader.readAsDataURL(file);
+    });
+    return { encoded, reading_order: values.get("reading_order") };
+  }
+
   function importFacts(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -205,17 +224,8 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     const content = String(values.get("content"));
     void run(async () => {
       if (importFormat === "pdf") {
-        const file = values.get("pdf");
-        if (!(file instanceof File) || !file.size || file.size > 2_000_000) {
-          throw new Error("Select a PDF smaller than 2 MB.");
-        }
-        const encoded = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
-          reader.onerror = () => reject(new Error("Could not read the PDF."));
-          reader.readAsDataURL(file);
-        });
-        await request("imports/resume-pdf", "POST", { encoded });
+        await request("imports/resume-pdf", "POST", await pdfImportData(values));
+        setPdfPreview(null);
       } else if (importFormat === "json") {
         const parsed = JSON.parse(content);
         const input = (Array.isArray(parsed) ? parsed : parsed.records) as RecordView[];
@@ -268,14 +278,15 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
           {canDiscover && <li><a href="#public-boards" className="underline">Configure sources</a>
             {" · "}{sources.filter((source) => source.config.enabled).length} enabled</li>}
           <li><a href="#application-review" className="underline">Review settings and worker health</a></li>
+          <li><a href="#ai-setup" className="underline">Check AI connection and budget</a></li>
         </ul>
       </nav>
       <div className="mb-4 flex gap-4">
         <button type="button" className="underline" onClick={exportBank}>Export private JSON</button>
-        <button type="button" className="underline" onClick={() => {
+        <button type="button" className="underline" disabled={busy} onClick={() => {
           setToken(""); setBank(null); setEditing(null); setError(""); setNotice("");
           setSources([]); setBoardSuggestions([]); setJobs([]); setOffset(0);
-          setAssessment(null); setResume(null);
+          setAssessment(null); setResume(null); setPdfPreview(null);
         }}>Sign out</button>
       </div>
       <ApplicationReview request={request} token={token.trim()} timezone={bank.profile.timezone} />
@@ -345,8 +356,8 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
       </form>
       <form id="career-import" className={panel} onSubmit={importFacts}>
         <h2 className="mb-3 text-xl font-semibold">Import résumé or records</h2>
-        <Field label="Format"><select className={field} value={importFormat}
-          onChange={(event) => setImportFormat(event.target.value)}>
+        <Field label="Format"><select className={field} value={importFormat} disabled={busy}
+          onChange={(event) => { setImportFormat(event.target.value); setPdfPreview(null); }}>
           <option value="text">Résumé text</option><option value="pdf">Résumé PDF</option>
           <option value="json">Structured JSON</option>
           <option value="latex">LaTeX text</option>
@@ -355,7 +366,32 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
           <input type="checkbox" name="restore_profile" /> Replace profile settings from this export
         </label>}
         <div className="mt-3">{importFormat === "pdf"
-          ? <Field label="Résumé PDF"><input className={field} type="file" name="pdf" accept=".pdf" required /></Field>
+          ? <fieldset className="space-y-3" disabled={busy}>
+            <Field label="Résumé PDF"><input className={field} type="file" name="pdf" accept=".pdf"
+              required onChange={() => setPdfPreview(null)} /></Field>
+            <Field label="Reading order"><select className={field} name="reading_order"
+              onChange={() => setPdfPreview(null)}>
+              <option value="document">Document order</option>
+              <option value="visual">Visual rows</option>
+              <option value="columns">Two columns, left first</option>
+            </select></Field>
+            <button type="button" className="underline" onClick={(event) => {
+              const form = event.currentTarget.form;
+              if (!form?.reportValidity()) return;
+              const values = new FormData(form);
+              void run(async () => {
+                setPdfPreview(null);
+                setPdfPreview(await request("imports/resume-pdf/preview", "POST", await pdfImportData(values)));
+              });
+            }}>Preview PDF extraction</button>
+            {pdfPreview && <ol className="divide-y max-h-80 overflow-auto">
+              {pdfPreview.map(({ record, source }, index) => <li key={index} className="py-2">
+                <small>Page {source.page}{source.column && " · column " + source.column}
+                  {" · line "}{source.line}{" · "}{record.kind}</small>
+                <p className="whitespace-pre-wrap break-words">{record.text}</p>
+              </li>)}
+            </ol>}
+          </fieldset>
           : <Field label="Paste content"><textarea className={field} name="content" required rows={4} /></Field>}
         </div>
         <button className={button + " mt-3"} disabled={busy}>Import drafts</button>
@@ -388,16 +424,20 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
               value={boardProvider} onChange={(event) => setBoardProvider(event.target.value)}>
               <option value="greenhouse">Greenhouse</option><option value="lever">Lever</option>
               <option value="lever_eu">Lever EU</option><option value="ashby">Ashby</option>
+              <option value="smartrecruiters">SmartRecruiters</option>
               <option value="career_page">Employer career page</option>
             </select></Field>
             <Field label="Public board identifier or URL"><input name="board" className={field} required /></Field>
             <Field label="Employer"><input name="employer" className={field} required /></Field>
             <Field label="Poll interval in minutes"><input name="interval" type="number" className={field}
               min={15} max={1440} defaultValue={60} required /></Field>
-            {boardProvider === "career_page" && <label className="flex items-center gap-2">
+            {boardProvider === "career_page" && <><label className="flex items-center gap-2">
               <input type="checkbox" name="page_polling_permitted" required />
               The employer permits recurring reads of this public HTTPS page
-            </label>}
+            </label><label className="flex items-center gap-2">
+              <input type="checkbox" name="auto_enroll_public_boards" />
+              Automatically enroll recognized public job board links on this page
+            </label></>}
           </div>
           <button className={button + " mt-3"} disabled={busy}>Register board</button>
         </form>
@@ -442,8 +482,9 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
               onClick={() => void run(() => loadDiscovery(offset))}>Refresh results</button>
           </div>
           <ul className="divide-y divide-[#c8d5cc]">
-            {sources.map(({ id, config, health, next_poll }) => <li key={id} className="py-3">
+            {sources.map(({ id, config, health, next_poll, discovered_from }) => <li key={id} className="py-3">
               <p className="font-semibold break-all">{config.employer} · {config.page_url ?? config.board}</p>
+              {discovered_from && <p className="text-sm break-all">Found on {discovered_from}</p>}
               <p className="text-sm">{health.error ?? (health.count === undefined ?
                 "Waiting for first scan" : health.count + " postings at last successful scan")}</p>
               {config.enabled && <p className="text-sm">Next poll {new Date(next_poll).toLocaleString()}</p>}
@@ -451,6 +492,15 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
                 await request("sources", "PUT", { ...config, enabled: !config.enabled });
                 await loadDiscovery(offset);
               })}>{config.enabled ? "Disable" : "Enable"} board</button>
+              <ul className="mt-1">{health.suggested_boards?.filter((source) => !sources.some(
+                ({ id }) => id === source.adapter + ":" + source.board.toLowerCase(),
+              )).map((source) => <li key={source.adapter + ":" + source.board}>
+                <button className="text-sm underline" type="button" disabled={busy}
+                  onClick={() => void run(async () => {
+                    await request("sources", "PUT", source);
+                    await loadDiscovery(offset);
+                  })}>Register {source.adapter} · {source.board}</button>
+              </li>)}</ul>
             </li>)}
           </ul>
           <h3 className="mt-5 font-semibold">Discovered jobs</h3>

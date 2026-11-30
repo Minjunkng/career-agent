@@ -93,6 +93,31 @@ and keeps the jobs queued.
 With an authorized key, model and budget configured, run
 `python -m career_agent.worker --paid-ai-smoke` for one bounded synthetic
 request. This command may incur a charge and sends no profile information.
+Point it at the same migrated database as the worker so both share the
+monthly allowance. The signed-in dashboard shows the effective limits,
+estimated spend and outstanding reservations under **AI connection and
+budget**. When the provider does not report usage, the request's estimated
+reservation remains charged against the applicable allowances. Set
+`CAREER_AGENT_AI_DAILY_USD` for a daily allowance below the monthly cap.
+
+### Draft application materials with AI
+
+Matching can select a focused set of verified résumé statements. The
+compiler preserves coverage of supported mandatory requirements when it
+fits the résumé to the page limit.
+
+In live dry run, set `CAREER_AGENT_AI_DRAFTS_ENABLED=1` and configure the
+same matching model and budget. For Compose, supply the API service key via
+`CAREER_AGENT_DRAFT_OPENAI_API_KEY`. For a native API process, use
+`OPENAI_API_KEY`. The feature is disabled by default.
+
+Open a manual application, choose a cover letter or enter experience questions,
+then select **Draft with AI for review**. The provider receives the role title,
+verified statements and eligible questions. It returns selections of complete
+statements, which Career Agent assembles into drafts with saved citations.
+Existing approved answers and your edits take precedence. Legal and sensitive
+questions stay owner-resolved. The action uses the shared AI budget and saves a
+new manual package for review.
 
 ### Compile résumés with the native worker
 

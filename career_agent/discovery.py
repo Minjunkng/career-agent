@@ -9,6 +9,7 @@ from html import unescape
 from html.parser import HTMLParser
 from io import StringIO
 from random import randint
+from time import monotonic
 from typing import Annotated, Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
@@ -31,6 +32,8 @@ from career_agent.storage import (
 )
 from career_agent.vacancies import application_readiness, requisition_key, vacancy_key
 
+PAGE_BOARD_LIMIT = 30
+
 sources = Table(
     "job_sources", metadata,
     Column("id", String(120), primary_key=True),
@@ -43,13 +46,14 @@ sources = Table(
 
 
 class Source(BaseModel):
-    adapter: Literal["greenhouse", "lever", "lever_eu", "ashby", "career_page"]
+    adapter: Literal["greenhouse", "lever", "lever_eu", "ashby", "career_page", "smartrecruiters"]
     board: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")]
     employer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     interval: int = Field(default=60, ge=15, le=1440)
     enabled: bool = True
     page_url: str | None = None
     page_polling_permitted: bool = False
+    auto_enroll_public_boards: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -68,6 +72,8 @@ class Source(BaseModel):
         hosts = {
             "boards.greenhouse.io": "greenhouse", "job-boards.greenhouse.io": "greenhouse",
             "jobs.lever.co": "lever", "jobs.eu.lever.co": "lever_eu", "jobs.ashbyhq.com": "ashby",
+            "careers.smartrecruiters.com": "smartrecruiters",
+            "jobs.smartrecruiters.com": "smartrecruiters",
         }
         if url.scheme != "https" or url.netloc.lower() not in hosts:
             raise ValueError("Enter a supported public job board URL")
@@ -105,11 +111,14 @@ class EmployerCSV(BaseModel):
     content: str = Field(min_length=1, max_length=60_000)
 
 
-def save_source(conn, source, now, *, enroll=False):
+def save_source(conn, source, now, *, enroll=False, discovered_from=None):
     row = conn.execute(select(sources).where(sources.c.id == source.identity)).mappings().first()
     if row and enroll:
         return {"id": row.id, **row.data}
-    data = {"config": source.model_dump(), "health": row.data.get("health", {}) if row else {}}
+    data = {**(row.data if row else {}), "config": source.model_dump()}
+    data.setdefault("health", {})
+    if discovered_from:
+        data["discovered_from"] = discovered_from
     values = {
         "data": data, "next_poll": stamp(now), "enabled": source.enabled,
         "lease": None, "lease_until": None,
@@ -233,16 +242,71 @@ def normalize_page(page, employer, html):
         except (ValueError, ValidationError):
             continue
         suggested[source.identity] = source.model_dump()
-    return postings, suggested
+    return postings, dict(list(suggested.items())[:PAGE_BOARD_LIMIT])
+
+
+def discover_page(source):
+    postings, boards = normalize_page(
+        source.page_url, source.employer, fetch_career_page(source.page_url),
+    )
+    if not postings and not boards:
+        raise ValueError("The career page has no structured postings or supported boards")
+    return postings, boards
+
+
+def discover_smartrecruiters(source, client):
+    url = f"https://api.smartrecruiters.com/v1/companies/{source.board}/postings"
+    deadline = monotonic() + 60
+    result = {}
+    offset = 0
+    expected = None
+    while expected is None or offset < expected:
+        if monotonic() >= deadline:
+            raise ValueError("SmartRecruiters scan exceeded time limit")
+        payload = read_json(client, url, {"limit": 25, "offset": offset, "destination": "PUBLIC"})
+        total, batch = payload["totalFound"], payload["content"]
+        if (type(total) is not int or not 0 <= total <= 100 or not isinstance(batch, list)
+                or payload.get("offset", offset) != offset
+                or expected is not None and total != expected or offset + len(batch) > total
+                or not batch and offset < total):
+            raise ValueError("SmartRecruiters feed is incomplete or exceeds the scan limit")
+        expected = total
+        offset += len(batch)
+        for listing in batch:
+            ident = str(listing["id"])
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", ident) or ident in result:
+                raise ValueError("SmartRecruiters returned an invalid or duplicate posting ID")
+            if monotonic() >= deadline:
+                raise ValueError("SmartRecruiters scan exceeded time limit")
+            detail = read_json(client, f"{url}/{ident}", {})
+            title = detail["name"]
+            if (str(detail["id"]) != ident or detail.get("active") is False
+                    or not isinstance(title, str) or not title.strip()):
+                raise ValueError("SmartRecruiters posting changed during the scan")
+            sections = (detail.get("jobAd") or {}).get("sections", {})
+            description = " ".join(
+                plain_text((sections.get(key) or {}).get("text") or "")
+                for key in ("jobDescription", "qualifications", "additionalInformation")
+            ).strip()
+            location = detail.get("location") or listing.get("location") or {}
+            result[ident] = {
+                "title": title, "employer": source.employer,
+                "location": ", ".join(filter(None, (location.get("city"), location.get("region"),
+                                                   location.get("country")))) or None,
+                "description": description, "url": safe_link(detail["postingUrl"]),
+                "work_mode": "remote" if location.get("remote") is True else None,
+                "published_at": detail.get("releasedDate") or listing.get("releasedDate"),
+                "employment_type": (detail.get("typeOfEmployment") or {}).get("label"),
+                "requisition_id": detail.get("jobId"),
+            }
+    return result
 
 
 def discover(source: Source, client: httpx.Client):
+    if source.adapter == "smartrecruiters":
+        return discover_smartrecruiters(source, client)
     if source.adapter == "career_page":
-        postings, _ = normalize_page(source.page_url, source.employer,
-                                     fetch_career_page(source.page_url))
-        if not postings:
-            raise ValueError("The career page has no structured postings")
-        return postings
+        return discover_page(source)[0]
     if source.adapter == "greenhouse":
         url = f"https://boards-api.greenhouse.io/v1/boards/{source.board}/jobs"
         payload = read_json(client, url, {"content": "true"})
@@ -353,7 +417,7 @@ def record_postings(conn, source_id, postings, now, *, initial=False, complete=T
             ))
 
 
-def complete_poll(engine, claim, now, postings=None, error=None, retry_after=0):
+def complete_poll(engine, claim, now, postings=None, error=None, retry_after=0, *, boards=None):
     with transaction(engine) as conn:
         row = conn.execute(select(sources).where(
             sources.c.id == claim.source.identity, sources.c.lease == claim.lease,
@@ -369,6 +433,22 @@ def complete_poll(engine, claim, now, postings=None, error=None, retry_after=0):
         else:
             update_jobs(conn, claim.source, postings, now, initial=not health.get("last_success"))
             health.update(last_success=stamp(now), count=len(postings))
+            if boards is not None:
+                health["suggested_boards"] = list(boards.values())
+                if boards and claim.source.auto_enroll_public_boards:
+                    page = claim.source.page_url
+                    enrolled = conn.execute(select(func.count()).select_from(sources).where(
+                        sources.c.data["discovered_from"].as_string() == page,
+                    )).scalar_one()
+                    registered = set(conn.execute(select(sources.c.id).where(
+                        sources.c.id.in_(boards),
+                    )).scalars())
+                    available = [item for ident, item in boards.items() if ident not in registered]
+                    for item in available[:max(0, PAGE_BOARD_LIMIT - enrolled)]:
+                        save_source(
+                            conn, Source.model_validate(item), now,
+                            enroll=True, discovered_from=page,
+                        )
         delay = max(minutes * 60 + randint(0, 30), retry_after)
         conn.execute(sources.update().where(sources.c.id == row.id).values(
             data={**row.data, "health": health}, lease=None, lease_until=None,
@@ -381,8 +461,12 @@ def poll_once(engine, client):
     claim = claim_due(engine, datetime.now(UTC))
     if not claim:
         return False
+    boards = None
     try:
-        postings = discover(claim.source, client)
+        if claim.source.adapter == "career_page":
+            postings, boards = discover_page(claim.source)
+        else:
+            postings = discover(claim.source, client)
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
         retry = error.response.headers.get("retry-after", "")
@@ -391,7 +475,7 @@ def poll_once(engine, client):
     except (httpx.RequestError, OSError, ValueError, KeyError, TypeError, AttributeError):
         complete_poll(engine, claim, datetime.now(UTC), error="Feed request or validation failed")
     else:
-        complete_poll(engine, claim, datetime.now(UTC), postings)
+        complete_poll(engine, claim, datetime.now(UTC), postings, boards=boards)
     return True
 
 

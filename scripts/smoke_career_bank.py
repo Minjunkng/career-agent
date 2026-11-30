@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 import httpx
 from playwright.sync_api import expect, sync_playwright
 from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from sqlalchemy import select
 
 from career_agent.discovery import record_postings, stamp
@@ -69,6 +70,10 @@ def check_browser(env):
             ready(health)
             ready(dashboard)
             sign_in()
+            page.get_by_role("button", name="Check setup status").click()
+            budget_status = page.get_by_text("No active paid analysis worker")
+            expect(budget_status).to_be_visible()
+            expect(page.get_by_role("button", name="Send a test notification")).to_be_disabled()
             page.get_by_label("Name", exact=True).fill("Synthetic Owner")
             page.get_by_role("button", name="Save profile").click()
             expect(page.get_by_text("Profile saved.")).to_be_visible()
@@ -79,6 +84,15 @@ def check_browser(env):
             expect(page.get_by_text("Draft saved.")).to_be_visible()
             page.get_by_role("button", name="verify", exact=True).click()
             expect(page.get_by_text("Record verified.")).to_be_visible()
+            selector = page.locator('#career-import select:has(option[value="pdf"])')
+            selector.select_option("pdf")
+            page.locator('input[name="pdf"]').set_input_files({
+                "name": "synthetic.pdf", "mimeType": "application/pdf", "buffer": sample_pdf(),
+            })
+            page.locator('select[name="reading_order"]').select_option("visual")
+            page.get_by_role("button", name="Preview PDF extraction").click()
+            expect(page.get_by_text("Synthetic PDF preview text.", exact=True)).to_be_visible()
+            selector.select_option("text")
             page.get_by_label("Paste content").fill(
                 "Synthetic project report\nDiscarded sample line.",
             )
@@ -113,11 +127,33 @@ def check_browser(env):
             review = page.get_by_role("region", name="Applications and activity")
             handoff = review.get_by_text("Continue this application on the employer site.")
             expect(handoff).to_be_visible()
+            review.get_by_text("Résumé evidence and file checksum").click()
+            expect(review.get_by_text("PDF SHA-256", exact=False)).to_be_visible()
             review.get_by_role("button", name="Review exact PDF and LaTeX").click()
             expect(review.get_by_title("Reviewed application PDF")).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
         browser.close()
     print("Owner persistence, import review and mobile application review passed.")
+
+
+def sample_pdf():
+    writer = PdfWriter()
+    page = writer.add_blank_page(500, 500)
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({
+            NameObject("/F1"): DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }),
+        }),
+    })
+    text = DecodedStreamObject()
+    text.set_data(b"BT /F1 12 Tf 30 420 Td (Synthetic PDF preview text.) Tj ET")
+    page.replace_contents(text)
+    binary = BytesIO()
+    writer.write(binary)
+    return binary.getvalue()
 
 
 def seed_manual_review(engine):

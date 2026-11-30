@@ -200,6 +200,49 @@ def test_portable_profile_restore_checks_explicit_revision(tmp_path, monkeypatch
     assert saved["profile"]["portfolio_url"] == "https://portfolio.example"
 
 
+def test_pdf_preview_preserves_column_provenance_without_persisting(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'pdf-preview.db').as_posix()}")
+    command.upgrade(Config("alembic.ini"), "head")
+    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    writer = PdfWriter()
+    page = writer.add_blank_page(500, 500)
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({
+            NameObject("/F1"): DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }),
+        }),
+    })
+    text = DecodedStreamObject()
+    text.set_data(b"\n".join([
+        b"BT /F1 12 Tf 310 420 Td (Skills) Tj ET",
+        b"BT /F1 12 Tf 30 420 Td (Experience) Tj ET",
+        b"BT /F1 12 Tf 310 400 Td (SQL reporting) Tj ET",
+        b"BT /F1 12 Tf 30 400 Td (Checked stock.) Tj ET",
+    ]))
+    page.replace_contents(text)
+    data = BytesIO()
+    writer.write(data)
+    payload = {"encoded": b64encode(data.getvalue()).decode(), "reading_order": "columns"}
+    path = "/api/imports/resume-pdf"
+    response = client.post(path + "/preview", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert client.get("/api/imports/batches").json() == []
+    assert client.get("/api/experience").json() == []
+    entries = response.json()
+    assert [(row["record"]["kind"], row["source"]["column"]) for row in entries] == [
+        ("experience", 1), ("skill", 2),
+    ]
+    saved = client.post(path, json=payload)
+    assert saved.status_code == 201
+    assert [(row["kind"], row["text"].strip(), row["state"]) for row in saved.json()] == [
+        ("experience", "Checked stock.", "draft"), ("skill", "SQL reporting", "draft"),
+    ]
+
+
 def test_structured_import_remaps_exported_evidence_links(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'roundtrip.db').as_posix()}")
     command.upgrade(Config("alembic.ini"), "head")

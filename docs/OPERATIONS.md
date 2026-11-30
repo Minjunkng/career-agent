@@ -50,6 +50,23 @@ and receipt requests through the shared socket. Its synthetic receipt store
 survives browser-service restarts on that private volume. Keep this profile
 on a separate disposable demo database.
 
+Set `CAREER_AGENT_API_PORT` and `CAREER_AGENT_WEB_PORT` in the temporary
+environment file to avoid conflicts with an existing stack. Both still
+bind to loopback. Export the matching synthetic owner token and set
+`CAREER_AGENT_COMPOSE_SMOKE_URL` to the chosen loopback API URL before
+running the smoke script. Windows installations with the standalone Compose
+CLI can use `docker-compose.exe` for the same commands.
+
+For the real elapsed-time check, start with a fresh controlled database and
+run `python -m scripts.smoke_controlled_compose --start-timed` in place of
+the immediate approval smoke. It prints the persisted UTC deadline. Restart
+the worker or database during the window, then run
+`python -m scripts.smoke_controlled_compose --check-timed` to check that
+deadline. Run it again after the deadline to verify the reminder and confirmed
+receipt. Use `--wait-timed` to wait for and verify the receipt in one process.
+Keep the Docker host awake and the controlled stack running through the
+deadline.
+
 ## Backup and restore
 
 Keep database dumps in an encrypted private directory. They include profile
