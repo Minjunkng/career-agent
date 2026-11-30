@@ -3,6 +3,7 @@ import os
 import subprocess
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
@@ -10,7 +11,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -23,9 +24,19 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 
 from career_agent.browser import ControlledATS, PreparedForm
+from career_agent.browser_broker import IsolatedATS
+from career_agent.controlled_demo import (
+    SCREENING_ANSWER,
+    SCREENING_QUESTION,
+    ControlledMatchProvider,
+    seed_controlled_demo,
+)
 from career_agent.demo import FakeProvider
-from career_agent.documents import artifacts
+from career_agent.documents import artifacts, generate_once, render_resume
+from career_agent.isolated_browser import create_broker
 from career_agent.main import create_app
+from career_agent.matching import activate_match_config, analyze_once
+from career_agent.preparation import prepare_controlled_once, requeue_controlled
 from career_agent.review import (
     ReviewConflict,
     application,
@@ -35,6 +46,7 @@ from career_agent.review import (
     deliver_one,
     freeze_restored_queue,
     inbox_delivery,
+    invalidate_one,
     reconcile_one,
     recover_one,
     run_intent,
@@ -44,7 +56,8 @@ from career_agent.review import (
     update_policy,
 )
 from career_agent.settings import Settings
-from career_agent.storage import database, jobs, transaction
+from career_agent.storage import applications, database, jobs, outbox, snapshots, transaction
+from career_agent.worker import review_once
 from career_agent.worker_health import write_heartbeat
 
 NOW = datetime(2026, 11, 28, 16, tzinfo=UTC)
@@ -158,6 +171,118 @@ def test_exact_deadline_restart_and_concurrent_claim(store):
     assert saved.data["receipt"]["reference"] == "controlled-1"
 
 
+def test_immediate_approval_racing_timeout_reserves_one_intent(store):
+    engine, pdf = store
+    ident = prepare(engine, pdf)
+    notify(engine)
+    row = state(engine, ident)
+    due = NOW + timedelta(hours=24)
+
+    def approve():
+        try:
+            decide(engine, ident, row.data["version"], row.data["snapshot_id"], "approve", due)
+        except ReviewConflict:
+            return
+
+    with ThreadPoolExecutor(3) as workers:
+        decisions = [workers.submit(approve), *[workers.submit(claim_one, engine, "demo", due)
+                                                for _ in range(2)]]
+        intents = [worker.result() for worker in decisions]
+    intent, = [item for item in intents if item]
+    assert state(engine, ident).status == "submitting"
+    assert claim_one(engine, "demo", due) is None
+    with engine.connect() as conn:
+        assert conn.execute(select(attempts.c.id)).scalar_one() == intent
+
+
+def test_model_configuration_change_holds_existing_review(store):
+    engine, pdf = store
+    ident = prepare(engine, pdf)
+    notify(engine)
+    activate_match_config(engine, ControlledMatchProvider(), True)
+    assert invalidate_one(engine, NOW)
+    assert state(engine, ident).status == "held"
+    assert claim_one(engine, "demo", NOW + timedelta(hours=24)) is None
+
+
+def test_expired_preparation_lease_fences_old_worker(store):
+    engine, _ = store
+    with transaction(engine) as conn:
+        job = conn.execute(select(jobs.c.data)).scalar_one()
+        conn.execute(jobs.update().values(data={**job, "fixture_profile_revision": 0}))
+        conn.execute(outbox.insert().values(id="prepare:artifact", status="queued", data={
+            "type": "controlled_preparation", "artifact_id": "artifact",
+            "tries": 0, "due": NOW.isoformat(timespec="microseconds"),
+        }))
+    started, release = Event(), Event()
+    instant = NOW
+
+    class Portal:
+        def accepts(self, _):
+            return True
+
+        def prepare(self, marker, _contact, _pdf, digest, **_):
+            if marker == "old":
+                started.set()
+                assert release.wait(timeout=5)
+            return PreparedForm(marker, FORM, digest, ())
+
+    portal = Portal()
+    with ThreadPoolExecutor(1) as worker:
+        old = worker.submit(prepare_controlled_once, engine, portal, "old", lambda: instant)
+        try:
+            assert started.wait(timeout=5)
+            assert not prepare_controlled_once(engine, portal, "new", lambda: instant)
+            instant += timedelta(minutes=2)
+            assert prepare_controlled_once(engine, portal, "new", lambda: instant)
+        finally:
+            release.set()
+        assert old.result(timeout=5)
+    with engine.connect() as conn:
+        row = conn.execute(select(applications)).mappings().one()
+        assert snapshot(conn, row.data["snapshot_id"])["form"]["fingerprint"] == "new"
+        assert conn.execute(select(outbox.c.status).where(
+            outbox.c.id == "prepare:artifact",
+        )).scalar_one() == "prepared"
+
+
+def test_due_review_reminder_takes_priority_over_notification_backlog(store):
+    engine, pdf = store
+    ident = prepare(engine, pdf)
+    assert deliver_one(engine, inbox_delivery, lambda: NOW)
+    row = state(engine, ident)
+    with transaction(engine) as conn:
+        conn.execute(outbox.insert(), [
+            {"id": f"backlog:{index}", "status": "queued", "data": {
+                "type": "review_notice", "kind": "manual", "application_id": ident,
+                "snapshot_id": row.data["snapshot_id"], "tries": 0,
+                "due": NOW.isoformat(timespec="microseconds"),
+            }} for index in range(50)
+        ])
+    assert deliver_one(engine, inbox_delivery, lambda: NOW + timedelta(hours=22))
+    assert state(engine, ident).data["reminder_sent"]
+    assert claim_one(engine, "demo", NOW + timedelta(hours=24))
+
+
+def test_owner_can_request_one_notification_test_per_hour(store):
+    engine, _ = store
+    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)))
+    path = "/api/operations/notification-test"
+    assert client.post(path).status_code == 401
+    assert client.post(path, headers=AUTH).status_code == 202
+    assert client.post(path, headers=AUTH).status_code == 409
+    observed = []
+
+    def inbox(notice):
+        observed.append(notice)
+        return True
+
+    assert deliver_one(engine, inbox)
+    assert len(observed) == 1 and observed[0]["application_id"] is None
+    assert any(item["kind"] == "notification.test"
+               for item in client.get("/api/activity", headers=AUTH).json())
+
+
 @pytest.mark.parametrize("action", ["hold", "reject", "pause", "form_drift", "closed"])
 def test_blocks_after_claim_before_send(store, action):
     engine, pdf = store
@@ -231,6 +356,7 @@ def test_manual_handoff_activity_and_outcome_api(store):
     assert client.get("/api/applications").status_code == 401
     health = client.get("/api/operations", headers=AUTH).json()
     assert health["workers"][0]["role"] == "review" and health["workers"][0]["recent"]
+    assert health["daily"]["confirmed"] == 0 and health["daily"]["input_tokens"] == 0
     row, = client.get("/api/applications", headers=AUTH).json()
     assert row["status"] == "manual" and row["deadline"] is None
     path = f"/api/applications/{row['id']}"
@@ -245,6 +371,15 @@ def test_manual_handoff_activity_and_outcome_api(store):
     assert new["snapshot"]["materials"]["answers"][0]["status"] == "held"
     with engine.connect() as conn:
         assert snapshot(conn, row["snapshot_id"])["materials"] == {}
+    assert client.post(path + "/materials", headers=AUTH, json={
+        "version": new["version"], "artifact_id": "artifact",
+        "cover_letter_text": "Owner-authored synthetic letter.",
+        "questions": [{"question": "Unknown question"}],
+        "edited_answers": [{"question": "Unknown question?", "value": "Owner response."}],
+    }).status_code == 200
+    new = client.get(path, headers=AUTH).json()
+    assert new["snapshot"]["materials"]["cover_letter"]["status"] == "owner_edit"
+    assert new["snapshot"]["materials"]["answers"][0]["value"] == "Owner response."
     result = client.put(path + "/outcome", headers=AUTH, json={
         "version": new["version"], "outcome": "interview",
     })
@@ -277,6 +412,62 @@ def test_expired_send_is_reconciled_by_matching_receipt_without_retry(store):
         "intent": intent, "reference": "actual", "snapshot_hash": frozen["hash"],
     }, later + timedelta(minutes=5))
     assert state(engine, ident).data["receipt"]["reference"] == "actual"
+
+
+def test_definite_pre_send_cancellation_can_reprepare_and_send_one_new_snapshot(store):
+    engine, pdf = store
+    ident = prepare(engine, pdf, auto_submit=False)
+    first = state(engine, ident)
+    decide(engine, ident, first.data["version"], first.data["snapshot_id"], "approve", NOW)
+    void = claim_one(engine, "demo", NOW)
+    later = NOW + timedelta(minutes=2)
+    assert recover_one(engine, later)
+    assert state(engine, ident).status == "held"
+    with transaction(engine) as conn:
+        assert stage(conn, "artifact", later, mode="demo", prepared=PreparedForm(
+            "new-schema", FORM, sha256(pdf).hexdigest(), (),
+        )) == ident
+    second = state(engine, ident)
+    assert first.data["snapshot_id"] != second.data["snapshot_id"]
+    decide(engine, ident, second.data["version"], second.data["snapshot_id"], "approve", later)
+    current = claim_one(engine, "demo", later)
+    calls = []
+
+    def submit(ident, frozen, _):
+        calls.append(ident)
+        return {"intent": ident, "snapshot_hash": frozen["hash"], "reference": "reviewed-again"}
+
+    for intent in (void, current, current):
+        run_intent(engine, intent, submit, lambda: later, verify=lambda *_: True)
+    assert calls == [current]
+    with engine.connect() as conn:
+        assert dict(conn.execute(select(attempts.c.id, attempts.c.state)).all()) == {
+            void: "void", current: "submitted",
+        }
+
+
+def test_attempt_migration_preserves_populated_review_history(database_target, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", database_target)
+    config = Config("alembic.ini")
+    command.upgrade(config, "0008_import_provenance")
+    engine = database(database_target)
+    history = {"reference": "synthetic-confirmation"}
+    with transaction(engine) as conn:
+        conn.execute(jobs.insert().values(id="old-job", source="fixture", external_id="001",
+                                         version=1, data={}))
+        conn.execute(applications.insert().values(id="old-application", job_id="old-job",
+                                                 status="submitted", data={"receipt": history}))
+        conn.execute(snapshots.insert().values(id="old-snapshot", application_id="old-application",
+                                              data={"immutable": True}))
+        conn.execute(attempts.insert().values(
+            id="old-intent", application_id="old-application", snapshot_id="old-snapshot",
+            state="submitted", data=history,
+        ))
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        assert application(conn, "old-application").data["receipt"] == history
+        assert snapshot(conn, "old-snapshot") == {"immutable": True}
+        assert conn.execute(select(attempts.c.data)).scalar_one() == history
 
 
 def test_restored_queue_is_disarmed_without_losing_the_snapshot(store):
@@ -343,19 +534,23 @@ def test_manual_handoff_deduplicates_tracking_aliases_but_keeps_distinct_jobs(st
     with transaction(engine) as conn:
         first = conn.execute(select(jobs.c.data)).scalar_one()
         base = "https://example.invalid/careers"
-        conn.execute(jobs.update().values(data={**first, "url": base + "?opening=1"}))
+        conn.execute(jobs.update().values(data={**first, "url": base + "?opening=1",
+                                               "requisition_id": "opening-1"}))
         artifact_data = conn.execute(select(artifacts.c.data)).scalar_one()
-        for label, query in (
-            ("alias", "?utm_source=syndication&opening=1"), ("distinct", "?opening=2"),
+        for label, url, requisition in (
+            ("alias", base + "?utm_source=syndication&opening=1", "opening-1"),
+            ("provider-alias", "https://other.example.invalid/job/analysis", "opening-1"),
+            ("distinct", base + "?opening=1", "opening-2"),
         ):
             conn.execute(jobs.insert().values(
                 id=label, source="other", external_id=label, version=1,
-                data={**first, "url": base + query},
+                data={**first, "url": url, "requisition_id": requisition},
             ))
             conn.execute(artifacts.insert().values(
                 id=label, job_id=label, job_version=1, profile_revision=0, config_key="fixture",
                 status="ready", data=artifact_data,
             ))
+    assert stage_manual_once(engine, NOW)
     assert stage_manual_once(engine, NOW)
     assert stage_manual_once(engine, NOW)
     assert stage_manual_once(engine, NOW)
@@ -365,10 +560,29 @@ def test_manual_handoff_deduplicates_tracking_aliases_but_keeps_distinct_jobs(st
 
 
 @pytest.mark.skipif(not os.getenv("CAREER_AGENT_BROWSER_TEST_CHANNEL"), reason="Needs Chromium")
-def test_timed_review_replays_form_and_receives_actual_local_http_receipt(store):
+@pytest.mark.parametrize("isolated", [False, True], ids=["direct", "broker"])
+def test_worker_prepares_discovered_fixture_and_receives_one_timed_receipt(
+    database_target, monkeypatch, isolated,
+):
     playwright = pytest.importorskip("playwright.sync_api")
-    engine, pdf = store
+    monkeypatch.setenv("DATABASE_URL", database_target)
+    command.upgrade(Config("alembic.ini"), "head")
+    engine = database(database_target)
+    output = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(612, 792)
+    writer.write(output)
+    pdf = output.getvalue()
     submitted = []
+    expected_fields = {**FORM, "tools": SCREENING_ANSWER}
+
+    class FixtureCompiler:
+        variant = "test"
+
+        def compile_resume(self, profile, claims):
+            assert profile.name == FORM["name"]
+            assert [item["text"] for item in claims] == ["Built SQL reports for sample inventory."]
+            return render_resume(profile, claims)[0], pdf
 
     class Portal(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -376,7 +590,9 @@ def test_timed_review_replays_form_and_receives_actual_local_http_receipt(store)
                 '<label>Name <input name="name" required></label>'
                 '<label>Email <input name="email" type="email" required></label>'
                 if self.path == "/contact"
-                else '<label>Résumé <input name="resume" type="file" required></label>'
+                else ('<label>Résumé <input name="resume" type="file" required></label>'
+                      f'<label>{SCREENING_QUESTION} '
+                      '<textarea name="tools" maxlength="100" required></textarea></label>')
             )
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -391,7 +607,7 @@ def test_timed_review_replays_form_and_receives_actual_local_http_receipt(store)
             parts = {part.get_param("name", header="Content-Disposition"): part.get_payload(
                 decode=True,
             ) for part in message.iter_parts()}
-            assert parts["resume"] == pdf and json.loads(parts["fields"]) == FORM
+            assert parts["resume"] == pdf and json.loads(parts["fields"]) == expected_fields
             submitted.append(parts["intent"].decode())
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -405,28 +621,66 @@ def test_timed_review_replays_form_and_receives_actual_local_http_receipt(store)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            origin = f"http://127.0.0.1:{server.server_port}"
-            with transaction(engine) as conn:
-                job = conn.execute(select(jobs.c.data)).scalar_one()
-                conn.execute(jobs.update().values(data={**job, "url": origin + "/contact"}))
+            adapter = ControlledATS(f"http://127.0.0.1:{server.server_port}")
+            assert seed_controlled_demo(engine, adapter, NOW)
+            assert not seed_controlled_demo(engine, adapter, NOW)
             update_policy(engine, 0, auto_submit=True, paused=False, mode="demo")
-            with playwright.sync_playwright() as session:
-                browser = session.chromium.launch(
-                    channel=os.environ["CAREER_AGENT_BROWSER_TEST_CHANNEL"],
+            assert analyze_once(engine, ControlledMatchProvider(), 100, fixture_only=True)
+            assert generate_once(engine, FixtureCompiler(), 80, fixture_only=True)
+            engine.dispose()
+            start = datetime.now(UTC)
+            with ExitStack() as stack:
+                channel = os.environ["CAREER_AGENT_BROWSER_TEST_CHANNEL"]
+                browser = None
+                if isolated:
+                    client = stack.enter_context(TestClient(create_broker(adapter, channel)))
+                    adapter = IsolatedATS(adapter.origin, client)
+                else:
+                    session = stack.enter_context(playwright.sync_playwright())
+                    browser = session.chromium.launch(channel=channel)
+                    stack.callback(browser.close)
+                def review_at(instant):
+                    return review_once(engine, "demo", inbox_delivery, adapter, browser,
+                                       now=lambda: instant)
+
+                assert review_at(start)
+                with engine.connect() as conn:
+                    ident = conn.execute(select(applications.c.id)).scalar_one()
+                    row = application(conn, ident)
+                    assert row.status == "ready_for_review"
+                    assert row.data["deadline"] is None
+                    frozen = snapshot(conn, row.data["snapshot_id"])
+                    assert frozen["form"]["fields"] == expected_fields
+                    [answer] = frozen["materials"]["answers"]
+                    assert answer["status"] == "approved_reuse"
+                    assert answer["field"] == "tools" and answer["evidence_revisions"]
+                assert review_at(start)
+                initial = state(engine, ident)
+                revised_at = start + timedelta(hours=1)
+                requeue_controlled(engine, ident, initial.data["version"],
+                                   initial.data["snapshot_id"], revised_at)
+                assert state(engine, ident).data["deadline"] is None
+                assert review_at(revised_at)
+                assert review_at(revised_at)
+                assert state(engine, ident).data["snapshot_id"] != initial.data["snapshot_id"]
+                assert datetime.fromisoformat(state(engine, ident).data["deadline"]) == (
+                    revised_at + timedelta(hours=24)
                 )
-                adapter = ControlledATS(origin)
-                prepared = adapter.prepare(browser, FORM, pdf, sha256(pdf).hexdigest())
-                with transaction(engine) as conn:
-                    ident = stage(conn, "artifact", NOW, mode="demo", prepared=prepared)
+                assert review_at(revised_at + timedelta(hours=22))
+                engine.dispose()
+                assert not review_at(revised_at + timedelta(hours=24, seconds=-1))
                 assert submitted == []
-                notify(engine)
-                deadline = NOW + timedelta(hours=24)
-                intent = claim_one(engine, "demo", deadline)
-                run_intent(engine, intent, adapter.submit, lambda: deadline,
-                           verify=lambda frozen, data: adapter.verify(browser, frozen, data))
-                assert submitted == [intent]
-                assert state(engine, ident).data["receipt"]["reference"] == "ATS-confirmed-1"
-                browser.close()
+                assert review_at(revised_at + timedelta(hours=24))
+                assert review_at(revised_at + timedelta(hours=24))
+                assert not review_at(revised_at + timedelta(hours=24))
+                receipt = state(engine, ident).data["receipt"]
+                assert submitted == [receipt["intent"]]
+                assert receipt["reference"] == "ATS-confirmed-1"
+                with engine.connect() as conn:
+                    preparation = conn.execute(select(outbox.c.status).where(
+                        outbox.c.data["type"].as_string() == "controlled_preparation",
+                    )).scalar_one()
+                    assert preparation == "prepared"
         finally:
             server.shutdown()
             thread.join()

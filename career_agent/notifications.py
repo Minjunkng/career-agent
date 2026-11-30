@@ -29,7 +29,7 @@ def configured_sender():
         message["Subject"] = "Career Agent application activity"
         message.set_content(
             f"{notice['kind'].capitalize()}: {notice['title']} at {notice['employer']}\n"
-            f"Application: {notice['application_id']}\n"
+            + (f"Application: {notice['application_id']}\n" if notice["application_id"] else "")
             + (f"Review deadline (UTC): {notice['deadline']}\n" if notice["deadline"] else "")
             + "Open your private Career Agent dashboard to review the materials.\n",
         )

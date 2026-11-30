@@ -17,9 +17,9 @@ from pypdf.errors import PdfReadError
 from sqlalchemy import JSON, Column, ForeignKey, Integer, String, Table, UniqueConstraint, select
 
 from career_agent.discovery import stamp
-from career_agent.knowledge import Profile, profile_row, records
-from career_agent.matching import assessments
-from career_agent.storage import jobs, metadata, transaction
+from career_agent.knowledge import RESUME_SECTIONS, Profile, profile_row, records, resume_style
+from career_agent.matching import active_match_config, assessments, terms
+from career_agent.storage import job_versions, jobs, metadata, outbox, transaction
 
 artifacts = Table(
     "resume_artifacts", metadata,
@@ -40,10 +40,6 @@ ESCAPES = {
 }
 TEMPLATE = "ats-single-column-v2"
 MAX_PDF = 1_000_000
-SECTIONS = {
-    "experience": "Experience", "accomplishment": "Achievements", "bullet": "Relevant experience",
-    "project": "Projects", "education": "Education", "skill": "Skills",
-}
 
 
 class MaterialClaim(BaseModel):
@@ -64,11 +60,17 @@ def escaped(text):
 
 
 def render_resume(profile: Profile, facts: list[dict], *, compact: bool = False):
+    style = resume_style(profile.resume_style_source)
+    size = style.get("size", 10 if compact else 11)
     lines = [profile.name]
     if profile.location:
         lines.append(profile.location)
     if profile.email:
         lines.append(profile.email)
+    if profile.phone:
+        lines.append(profile.phone)
+    if profile.portfolio_url:
+        lines.append(profile.portfolio_url)
     claims = [item["text"] for item in facts]
     if not profile.name or not claims:
         raise ValueError("A name and verified claims are required")
@@ -76,9 +78,12 @@ def render_resume(profile: Profile, facts: list[dict], *, compact: bool = False)
     expected = list(lines)
     grouped = {}
     for item in facts:
-        section = SECTIONS.get(item.get("kind"), "Relevant experience")
+        section = RESUME_SECTIONS.get(item.get("kind"), "Relevant experience")
         grouped.setdefault(section, []).append(item)
-    for section, items in grouped.items():
+    order = dict.fromkeys([*style.get("sections", []), *grouped])
+    for section in order:
+        if not (items := grouped.get(section)):
+            continue
         body.append(r"\section*{" + escaped(section) + "}")
         expected.append(section)
         for item in items:
@@ -88,7 +93,8 @@ def render_resume(profile: Profile, facts: list[dict], *, compact: bool = False)
             body.append(r"\noindent " + escaped(item["text"]) + r"\par\smallskip")
             expected.append(item["text"])
     tex = "\n".join([
-        r"\documentclass[" + ("10pt" if compact else "11pt") + "]{article}",
+        rf"\documentclass[{size}pt]{{article}}",
+        *([rf"\setlength{{\parskip}}{{{style['spacing']}pt}}"] if "spacing" in style else []),
         r"\pagestyle{empty}",
         r"\hyphenpenalty=10000",
         r"\setlength{\parindent}{0pt}",
@@ -140,7 +146,8 @@ class ResumeCompiler(ABC):
         return f"{TEMPLATE}:{self.max_pages}:{self.compact}"
 
     def compile_resume(self, profile, facts):
-        tex, expected = render_resume(profile, facts, compact=self.compact)
+        compact = profile.resume_template == "compact" if profile.resume_template else self.compact
+        tex, expected = render_resume(profile, facts, compact=compact)
         pdf = self.compile_source(tex)
         validate_pdf(pdf, expected, self.max_pages)
         return tex, pdf
@@ -181,7 +188,9 @@ class Tectonic(ResumeCompiler):
                 if output.stat().st_size > MAX_PDF:
                     raise ValueError("Compiler exceeded the PDF size limit")
                 pdf = output.read_bytes()
-            except (OSError, subprocess.SubprocessError):
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("Offline LaTeX compilation timed out") from None
+            except subprocess.CalledProcessError:
                 raise ValueError("Offline LaTeX compilation failed") from None
         return pdf
 
@@ -213,7 +222,7 @@ class SpoolCompiler(ResumeCompiler):
                 if failed.exists():
                     raise ValueError("Isolated LaTeX compilation failed")
                 time.sleep(0.1)
-            raise ValueError("Isolated LaTeX compilation timed out")
+            raise TimeoutError("Isolated LaTeX compilation timed out")
         finally:
             for path in (pending, ready, failed, temporary):
                 path.unlink(missing_ok=True)
@@ -231,7 +240,7 @@ def configured_compiler():
     return Tectonic(executable, cache)
 
 
-def relevant_claims(facts, requirements, evidence_order=()):
+def relevant_claims(facts, requirements, evidence_order=(), *, job_title=""):
     priority = {"mandatory": 3, "preferred": 2, "context": 1}
     ranked = {}
     for requirement in requirements:
@@ -243,15 +252,20 @@ def relevant_claims(facts, requirements, evidence_order=()):
     order = {ref: index for index, ref in enumerate(evidence_order)}
     candidates = []
     for row in facts:
+        roles = [tag.partition(":")[2].strip() for tag in row.data.get("tags", [])
+                 if tag.casefold().startswith("role:")] if row.kind == "bullet" else []
+        scoped = any(terms(role) == terms(job_title) for role in roles if role)
+        if roles and not scoped:
+            continue
         refs = set(row.data.get("evidence_ids", [])) if row.kind == "bullet" else {row.id}
         score = sum(ranked.get(ref, 0) for ref in refs)
         if score and refs <= revisions.keys():
             rank = min(order.get(ref, len(order)) for ref in refs)
-            candidates.append((rank, -score, row.kind != "bullet", row.id, row, refs))
+            candidates.append((rank, -score, not scoped, row.kind != "bullet", row.id, row, refs))
     selected = []
     used = set()
     seen_text = set()
-    for _, _, _, _, row, refs in sorted(candidates):
+    for _, _, _, _, _, row, refs in sorted(candidates):
         normalized = " ".join(row.data["text"].casefold().split())
         if not refs & used and normalized not in seen_text and len(row.data["text"]) <= 400:
             kind = row.kind
@@ -276,16 +290,25 @@ def relevant_claims(facts, requirements, evidence_order=()):
     return selected
 
 
-def generate_once(engine, compiler: ResumeCompiler, threshold: int):
+def generate_once(engine, compiler: ResumeCompiler, threshold: int, *, fixture_only=False):
     now = datetime.now(UTC)
     with transaction(engine) as conn:
         owner = profile_row(conn)
         profile = Profile.model_validate(owner.data)
         if not profile.name:
             return False
-        matched = conn.execute(select(assessments).join(jobs).where(
+        active = active_match_config(conn, fixture_only)
+        source_scope = jobs.c.source == "fixture" if fixture_only else jobs.c.source != "fixture"
+        matched = conn.execute(select(
+            assessments, jobs.c.data["resume_style"].as_string().label("resume_style"),
+            jobs.c.data["title"].as_string().label("job_title"),
+        ).join(jobs).where(
+            source_scope,
+            (jobs.c.data["fixture_profile_revision"].as_integer() == owner.revision
+             if fixture_only else True),
             assessments.c.job_version == jobs.c.version,
             assessments.c.profile_revision == owner.revision,
+            assessments.c.config_key == active if active else True,
             jobs.c.data["open"].as_boolean().is_(True),
         ).order_by(assessments.c.data["recorded_at"].as_string().desc())).mappings().all()
         states = {
@@ -294,6 +317,7 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int):
                 artifacts.c.id, artifacts.c.job_id, artifacts.c.job_version, artifacts.c.config_key,
                 artifacts.c.status,
                 artifacts.c.data["lease_until"].as_string().label("lease_until"),
+                artifacts.c.data["tries"].as_integer().label("tries"),
             ).where(
                 artifacts.c.profile_revision == owner.revision,
             )).mappings()
@@ -308,21 +332,34 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int):
                 candidate.data["score"] is None or candidate.data["score"] < threshold
             ):
                 continue
-            version_key = sha256(f"{candidate.config_key}:{compiler.variant}".encode()).hexdigest()
+            layout = compiler.variant
+            if profile.resume_template:
+                layout += ":" + profile.resume_template
+            version_key = sha256(f"{candidate.config_key}:{layout}".encode()).hexdigest()
             current = states.get((candidate.job_id, candidate.job_version, version_key))
             if current is None or (
-                current.status == "compiling" and current.lease_until <= stamp(now)
-            ):
+                current.status in {"compiling", "retry"} and current.lease_until <= stamp(now)
+            ) or current.status == "queued":
                 match = candidate
                 break
         if match is None:
             return False
+        if match.resume_style is not None:
+            profile = profile.model_copy(update={"resume_style_source": match.resume_style})
         current_id = current.id if current else str(uuid4())
         lease = str(uuid4())
-        state = {"lease": lease, "lease_until": stamp(now + timedelta(minutes=2))}
+        tries = (current.tries or 0) + 1 if current else 1
+        state = {"lease": lease, "lease_until": stamp(now + timedelta(minutes=2)), "tries": tries,
+                 "assessment_config": match.config_key}
         if current:
+            if tries > 3:
+                conn.execute(artifacts.update().where(artifacts.c.id == current_id).values(
+                    status="held", data={"error": "Compiler retry limit reached",
+                                         "assessment_config": match.config_key},
+                ))
+                return True
             conn.execute(artifacts.update().where(artifacts.c.id == current_id).values(
-                data=state,
+                status="compiling", data=state,
             ))
         else:
             conn.execute(artifacts.insert().values(
@@ -336,6 +373,7 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int):
         )).mappings().all()
         claims = relevant_claims(
             facts, match.data["requirements"], match.data.get("resume_evidence_order", []),
+            job_title=match.job_title or "",
         )
 
     try:
@@ -354,11 +392,19 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int):
             "template": TEMPLATE, "tex": tex, "pdf": b64encode(pdf).decode("ascii"),
             "tex_sha256": sha256(tex.encode()).hexdigest(), "pdf_sha256": sha256(pdf).hexdigest(),
             "verified_claims": claims[:count], "generated_at": stamp(datetime.now(UTC)),
-            "layout": compiler.variant, "assessment_config": match.config_key,
+            "layout": layout, "assessment_config": match.config_key,
+            "style_sha256": sha256(profile.resume_style_source.encode()).hexdigest(),
+            "letter_evidence_order": match.data.get("letter_evidence_order", []),
         }
         status = "ready"
-    except (ValueError, OSError, PdfReadError):
-        state = {"error": "Résumé generation or validation failed"}
+    except OSError:
+        status = "held" if tries >= 3 else "retry"
+        state = {"error": "Compiler temporarily unavailable", "tries": tries,
+                 "lease_until": stamp(datetime.now(UTC) + timedelta(minutes=2 ** tries)),
+                 "assessment_config": match.config_key}
+    except (ValueError, PdfReadError):
+        state = {"error": "Résumé generation or validation failed",
+                 "assessment_config": match.config_key}
         status = "held"
 
     with transaction(engine) as conn:
@@ -371,9 +417,75 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int):
         if row.data.get("lease") != lease:
             return True
         if (owner.revision != profile_row(conn).revision
-                or current_job.version != match.job_version or not current_job.data["open"]):
+                or current_job.version != match.job_version or not current_job.data["open"]
+                or active_match_config(conn, fixture_only) not in (None, match.config_key)):
             status, state = "obsolete", {"error": "Job or profile changed during compilation"}
         conn.execute(artifacts.update().where(artifacts.c.id == current_id).values(
             status=status, data=state,
         ))
+        if fixture_only and status == "ready":
+            conn.execute(outbox.insert().values(
+                id=f"prepare:{current_id}", status="queued", data={
+                    "type": "controlled_preparation", "artifact_id": current_id,
+                    "due": state["generated_at"], "queued_at": state["generated_at"], "tries": 0,
+                },
+            ))
     return True
+
+
+def retry_artifact(engine, job_id, artifact_id):
+    with transaction(engine) as conn:
+        row = conn.execute(select(
+            artifacts, jobs.c.source, jobs.c.version.label("current_version"),
+            jobs.c.data["open"].as_boolean().label("open"),
+        ).join(jobs).where(artifacts.c.id == artifact_id, artifacts.c.job_id == job_id)
+            ).mappings().first()
+        if (not row or row.status != "held" or not row.open
+                or row.current_version != row.job_version
+                or row.profile_revision != profile_row(conn).revision):
+            return False
+        active = active_match_config(conn, row.source == "fixture")
+        if active and row.data.get("assessment_config") != active:
+            return False
+        conn.execute(artifacts.update().where(artifacts.c.id == artifact_id).values(
+            status="queued", data={"assessment_config": row.data.get("assessment_config")},
+        ))
+    return True
+
+
+def save_job_style(engine, job_id, version, source):
+    resume_style(source)
+    with transaction(engine) as conn:
+        job = conn.execute(select(jobs).where(jobs.c.id == job_id)).mappings().first()
+        if not job or job.version != version or not job.data["open"]:
+            return None
+        if job.data.get("resume_style", "") == source:
+            return job.version
+        current = {**job.data}
+        if source:
+            current["resume_style"] = source
+        else:
+            current.pop("resume_style", None)
+        next_version = job.version + 1
+        conn.execute(jobs.update().where(jobs.c.id == job_id).values(
+            version=next_version, data=current,
+        ))
+        conn.execute(job_versions.insert().values(
+            job_id=job_id, version=next_version, data=current,
+        ))
+        owner = profile_row(conn)
+        previous = conn.execute(select(assessments).where(
+            assessments.c.job_id == job_id, assessments.c.job_version == version,
+            assessments.c.profile_revision == owner.revision,
+        )).mappings().all()
+        if previous:
+            conn.execute(assessments.insert(), [
+                {**row, "job_version": next_version} for row in previous
+            ])
+        conn.execute(outbox.insert().values(
+            id=f"{job_id}:{next_version}", status="pending", data={
+                "type": "job.updated", "job_id": job_id, "version": next_version,
+                "queued_at": stamp(datetime.now(UTC)),
+            },
+        ))
+    return next_version

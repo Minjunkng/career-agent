@@ -1,21 +1,21 @@
 """Application snapshots, decisions, delivery and controlled submission intents."""
 
-import json
 from base64 import b64decode
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
-from sqlalchemy import JSON, Column, ForeignKey, String, Table, func, or_, select
+from sqlalchemy import JSON, Column, ForeignKey, Index, String, Table, case, cast, func, or_, select
 
 from career_agent.discovery import stamp
 from career_agent.documents import artifacts
 from career_agent.knowledge import profile_row
+from career_agent.matching import active_match_config
 from career_agent.storage import (
     applications,
     events,
+    job_versions,
     jobs,
     metadata,
     outbox,
@@ -23,15 +23,18 @@ from career_agent.storage import (
     transaction,
     workspace,
 )
+from career_agent.vacancies import digest, requisition_key, vacancy_key
 
 attempts = Table(
     "submission_attempts", metadata,
     Column("id", String(36), primary_key=True),
-    Column("application_id", ForeignKey("applications.id"), nullable=False, unique=True),
+    Column("application_id", ForeignKey("applications.id"), nullable=False),
     Column("snapshot_id", ForeignKey("snapshots.id"), nullable=False, unique=True),
     Column("state", String(25), nullable=False),
     Column("data", JSON, nullable=False),
 )
+Index("uq_submission_attempts_active_application", attempts.c.application_id, unique=True,
+      sqlite_where=attempts.c.state != "void", postgresql_where=attempts.c.state != "void")
 DEFAULT_POLICY = {"revision": 0, "auto_submit": False, "paused": False}
 WINDOW = timedelta(hours=24)
 REMINDER = timedelta(hours=2)
@@ -50,24 +53,6 @@ class DuplicateVacancy(ReviewConflict):
 
 def now_utc():
     return datetime.now(UTC)
-
-
-def digest(value):
-    return sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
-
-
-def vacancy_key(posting, job_id):
-    url = posting.get("url")
-    if not url:
-        return digest(["job", job_id])
-    parts = urlsplit(url)
-    query = sorted(
-        (key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
-        if not key.casefold().startswith("utm_")
-    )
-    canonical = urlunsplit((parts.scheme.lower(), parts.netloc.lower(),
-                            parts.path.rstrip("/") or "/", urlencode(query), ""))
-    return digest(["url", canonical])
 
 
 def policy(conn):
@@ -107,6 +92,12 @@ def snapshot(conn, ident):
     return conn.execute(select(snapshots.c.data).where(snapshots.c.id == ident)).scalar_one()
 
 
+def current_attempt(conn, application_id):
+    return conn.execute(select(attempts).where(
+        attempts.c.application_id == application_id, attempts.c.state != "void",
+    )).mappings().first()
+
+
 def transition(conn, row, status, now, **changes):
     data = {**row.data, **changes, "version": row.data["version"] + 1, "updated_at": stamp(now)}
     conn.execute(applications.update().where(applications.c.id == row.id).values(
@@ -120,7 +111,7 @@ def enqueue_notice(conn, row_id, snapshot_id, kind, due):
     conn.execute(outbox.insert().values(
         id=f"review:{snapshot_id}:{kind}", status="queued", data={
             "type": "review_notice", "kind": kind, "application_id": row_id,
-            "snapshot_id": snapshot_id, "due": stamp(due), "tries": 0,
+            "snapshot_id": snapshot_id, "due": stamp(due), "queued_at": stamp(due), "tries": 0,
         },
     ))
 
@@ -135,45 +126,61 @@ def current_artifact(conn, artifact_id):
     if (not row or not row.posting["open"] or row.current_job_version != row.job_version
             or row.profile_revision != profile_row(conn).revision):
         raise ReviewConflict("A current ready résumé is required")
+    active = active_match_config(conn, row.source == "fixture")
+    if active and row.data.get("assessment_config") != active:
+        raise ReviewConflict("The matching configuration changed")
     return row
 
 
-def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_dry_run"):
+def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_dry_run",
+          hold_reason=None):
     """Freeze bytes by reference to the immutable artifact and store exact form values."""
     row = current_artifact(conn, artifact_id)
-    if prepared is not None and (
-        mode != "demo" or row.source != "fixture" or prepared.unresolved
-        or prepared.upload_fingerprint != row.data["pdf_sha256"]
-        or any(answer.get("status") != "approved_reuse"
-               for answer in (materials or {}).get("answers", []))
-    ):
+    controlled = prepared is not None or hold_reason is not None
+    if controlled and (mode != "demo" or row.source != "fixture" or (
+        not hold_reason and (prepared.unresolved
+                             or prepared.upload_fingerprint != row.data["pdf_sha256"]
+                             or any(answer.get("status") != "approved_reuse"
+                                    for answer in (materials or {}).get("answers", [])))
+    )):
         raise ReviewConflict("Controlled preparation is incomplete or unavailable for this job")
     existing = conn.execute(select(applications).where(
         applications.c.job_id == row.job_id,
     )).mappings().first()
     canonical = vacancy_key(row.posting, row.job_id)
-    duplicate = conn.execute(select(applications.c.id).join(
+    requisition = requisition_key(row.posting)
+    same_url = snapshots.c.data["vacancy_key"].as_string() == canonical
+    other_requisition = snapshots.c.data["requisition_key"].as_string()
+    query = select(applications.c.id).join(
         snapshots, snapshots.c.id == applications.c.data["snapshot_id"].as_string(),
-    ).where(
-        applications.c.job_id != row.job_id,
-        snapshots.c.data["vacancy_key"].as_string() == canonical,
-    )).first()
+    ).where(applications.c.job_id != row.job_id)
+    if requisition:
+        query = query.where(or_(other_requisition == requisition,
+                                same_url & other_requisition.is_(None)))
+    else:
+        query = query.where(same_url)
+    duplicate = conn.execute(query.limit(1)).first()
+    if not duplicate and requisition:
+        old_postings = conn.execute(select(job_versions.c.data).select_from(applications).join(
+            snapshots, snapshots.c.id == applications.c.data["snapshot_id"].as_string(),
+        ).join(job_versions, (job_versions.c.job_id == applications.c.job_id) & (
+            job_versions.c.version == snapshots.c.data["job_version"].as_integer()
+        )).where(applications.c.job_id != row.job_id, other_requisition.is_(None))).scalars()
+        duplicate = any(requisition_key(posting) == requisition for posting in old_postings)
     if duplicate:
         raise DuplicateVacancy("This vacancy already has an application")
     if existing and existing.status not in {"manual", "held"}:
         raise ReviewConflict("This job already has an application or terminal decision")
-    if existing and conn.execute(select(attempts.c.id).where(
-        attempts.c.application_id == existing.id,
-    )).first():
+    if existing and current_attempt(conn, existing.id):
         raise ReviewConflict("This job already has a submission intent")
     ident = existing.id if existing else str(uuid4())
     snap = str(uuid4())
-    status = "ready_for_review" if prepared is not None else "manual"
+    status = "held" if hold_reason else ("ready_for_review" if controlled else "manual")
     data = {
         "version": 1, "snapshot_id": snap, "title": row.posting["title"],
         "employer": row.posting.get("employer", ""), "created_at": stamp(now),
         "review_started_at": None, "deadline": None, "reminder_sent": False,
-        "outcome": None, "receipt": None,
+        "outcome": None, "receipt": None, "reason": hold_reason, "decision": None,
     }
     if not existing:
         conn.execute(applications.insert().values(
@@ -187,8 +194,10 @@ def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_d
         "vacancy_key": canonical,
         "form": asdict(prepared) if prepared is not None else None,
         "materials": materials or {}, "created_at": stamp(now),
-        "adapter": "controlled" if prepared is not None else "manual",
+        "adapter": "controlled" if controlled else "manual",
     }
+    if requisition:
+        payload["requisition_key"] = requisition
     conn.execute(snapshots.insert().values(id=snap, application_id=ident, data={
         **payload, "hash": digest(payload),
     }))
@@ -196,24 +205,31 @@ def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_d
         transition(conn, existing, status, now, **{k: v for k, v in data.items() if k != "version"})
     else:
         record_event(conn, "application." + status, ident, now, version=1)
-    enqueue_notice(conn, ident, snap, "ready" if prepared is not None else "manual", now)
+    if not hold_reason:
+        enqueue_notice(conn, ident, snap, "ready" if controlled else "manual", now)
     return ident
 
 
 def stage_manual_once(engine, now):
     with transaction(engine) as conn:
         owner = profile_row(conn)
+        active = active_match_config(conn, False)
         candidate = conn.execute(
-            select(artifacts.c.id, artifacts.c.job_id).join(jobs, artifacts.c.job_id == jobs.c.id)
+            select(artifacts.c.id, artifacts.c.job_id, jobs.c.version)
+            .join(jobs, artifacts.c.job_id == jobs.c.id)
             .outerjoin(applications, applications.c.job_id == jobs.c.id).where(
                 artifacts.c.status == "ready", jobs.c.data["open"].as_boolean().is_(True),
                 artifacts.c.job_version == jobs.c.version,
                 artifacts.c.profile_revision == owner.revision,
+                jobs.c.data["fixture_profile_revision"].as_integer().is_(None),
+                artifacts.c.data["assessment_config"].as_string() == active if active else True,
                 applications.c.id.is_(None),
                 ~select(outbox.c.id).where(
-                    outbox.c.id == ("manual-stage:" + artifacts.c.job_id),
+                    outbox.c.id == ("manual-stage:" + artifacts.c.job_id + ":"
+                                    + cast(jobs.c.version, String)),
                 ).exists(),
-            ).order_by(artifacts.c.data["generated_at"].as_string().desc()).limit(1),
+            ).order_by(artifacts.c.data["generated_at"].as_string().asc().nulls_last(),
+                       artifacts.c.id).limit(1),
         ).first()
         if not candidate:
             return False
@@ -221,7 +237,8 @@ def stage_manual_once(engine, now):
             stage(conn, candidate.id, now)
         except DuplicateVacancy:
             conn.execute(outbox.insert().values(
-                id="manual-stage:" + candidate.job_id, status="duplicate", data={
+                id=f"manual-stage:{candidate.job_id}:{candidate.version}",
+                status="duplicate", data={
                     "type": "manual_handoff_duplicate", "job_id": candidate.job_id,
                 },
             ))
@@ -256,14 +273,21 @@ def freshness(conn, frozen, now):
 def invalidate_one(engine, now):
     with transaction(engine) as conn:
         profile = profile_row(conn)
+        live = active_match_config(conn, False)
+        demo = active_match_config(conn, True)
+        config = case((jobs.c.source == "fixture", demo), else_=live)
         row = conn.execute(select(applications).join(jobs, applications.c.job_id == jobs.c.id)
                            .join(snapshots, snapshots.c.id ==
-                                 applications.c.data["snapshot_id"].as_string()).where(
+                                 applications.c.data["snapshot_id"].as_string())
+                           .outerjoin(artifacts, artifacts.c.id ==
+                                      snapshots.c.data["artifact_id"].as_string()).where(
             applications.c.status.in_(("manual", "ready_for_review", "pending_review", "approved")),
             or_(
                 jobs.c.data["open"].as_boolean().is_not(True),
                 jobs.c.version != snapshots.c.data["job_version"].as_integer(),
                 snapshots.c.data["profile_revision"].as_integer() != profile.revision,
+                config.is_not(None) & artifacts.c.data["assessment_config"].as_string()
+                .is_distinct_from(config),
             ),
         ).limit(1)).mappings().first()
         if not row:
@@ -306,23 +330,38 @@ def inbox_delivery(_notice):
     return True
 
 
+def enqueue_channel_test(engine, now):
+    ident = "notice-test:" + stamp(now)[:13]
+    with transaction(engine) as conn:
+        if conn.execute(select(outbox.c.id).where(outbox.c.id == ident)).first():
+            return False
+        conn.execute(outbox.insert().values(id=ident, status="queued", data={
+            "type": "review_notice", "kind": "test", "application_id": None,
+            "snapshot_id": None, "tries": 0, "due": stamp(now), "queued_at": stamp(now),
+        }))
+    return True
+
+
 def deliver_one(engine, sender, now=now_utc):
     start = now()
     with transaction(engine) as conn:
+        kind = outbox.c.data["kind"].as_string()
         queued = conn.execute(select(outbox).where(
             outbox.c.status.in_(("queued", "notifying")),
             outbox.c.data["type"].as_string() == "review_notice",
             outbox.c.data["due"].as_string() <= stamp(start),
-        ).order_by(outbox.c.data["due"].as_string()).limit(1)).mappings().first()
+        ).order_by(case((kind == "reminder", 0), (kind == "ready", 1), else_=2),
+                   outbox.c.data["due"].as_string(), outbox.c.id).limit(1)).mappings().first()
         if not queued:
             return False
         notice = queued.data
-        row = application(conn, notice["application_id"])
+        row = application(conn, notice["application_id"]) if notice["application_id"] else None
         expected = {
             "ready": "ready_for_review", "reminder": "pending_review", "manual": "manual",
             "submitted": "submitted", "uncertain": "uncertain",
-        }[notice["kind"]]
-        if row.status != expected or row.data["snapshot_id"] != notice["snapshot_id"]:
+        }.get(notice["kind"])
+        if notice["kind"] != "test" and (not row or row.status != expected
+                                        or row.data["snapshot_id"] != notice["snapshot_id"]):
             conn.execute(outbox.update().where(outbox.c.id == queued.id).values(status="obsolete"))
             return True
         if notice["kind"] in {"ready", "reminder"}:
@@ -338,9 +377,10 @@ def deliver_one(engine, sender, now=now_utc):
             data={**notice, "lease": lease, "due": stamp(start + timedelta(minutes=1))},
         ))
         envelope = {
-            "id": queued.id, "kind": notice["kind"], "application_id": row.id,
-            "title": row.data["title"], "employer": row.data["employer"],
-            "deadline": row.data["deadline"],
+            "id": queued.id, "kind": notice["kind"], "application_id": row.id if row else None,
+            "title": row.data["title"] if row else "Notification channel",
+            "employer": row.data["employer"] if row else "Career Agent",
+            "deadline": row.data["deadline"] if row else None,
         }
     try:
         delivered = sender(envelope)
@@ -349,15 +389,16 @@ def deliver_one(engine, sender, now=now_utc):
     end = now()
     with transaction(engine) as conn:
         task = conn.execute(select(outbox).where(outbox.c.id == queued.id)).mappings().one()
-        if task.data.get("lease") != lease:
+        if task.status != "notifying" or task.data.get("lease") != lease:
             return True
-        row = application(conn, notice["application_id"])
-        current = row.status == expected and row.data["snapshot_id"] == notice["snapshot_id"]
+        row = application(conn, notice["application_id"]) if notice["application_id"] else None
+        current = (row and row.status == expected
+                   and row.data["snapshot_id"] == notice["snapshot_id"])
         if delivered:
             conn.execute(outbox.update().where(outbox.c.id == queued.id).values(
                 status="delivered", data={**notice, "delivered_at": stamp(end)},
             ))
-            record_event(conn, "notification." + notice["kind"], row.id, end)
+            record_event(conn, "notification." + notice["kind"], notice["application_id"], end)
             if current and notice["kind"] == "ready":
                 deadline = end + WINDOW
                 transition(conn, row, "pending_review", end, review_started_at=stamp(end),
@@ -371,7 +412,7 @@ def deliver_one(engine, sender, now=now_utc):
                 status="dead" if tries >= 4 else "queued",
                 data={**notice, "tries": tries, "due": stamp(end + timedelta(minutes=2 ** tries))},
             ))
-            record_event(conn, "notification.failed", row.id, end, tries=tries)
+            record_event(conn, "notification.failed", notice["application_id"], end, tries=tries)
             if current and tries >= 4 and notice["kind"] in {"ready", "reminder"}:
                 transition(conn, row, "held", end, reason="Review notification failed")
     return True
@@ -414,9 +455,7 @@ def claim_one(engine, mode, now):
             if reason:
                 transition(conn, row, "held", now, reason=reason)
                 continue
-            if conn.execute(select(attempts.c.id).where(
-                attempts.c.application_id == row.id,
-            )).first():
+            if current_attempt(conn, row.id):
                 continue
             decision = "policy_timeout" if row.status == "pending_review" else "owner"
             intent = str(uuid4())
@@ -552,9 +591,7 @@ def freeze_restored_queue(engine, now):
                                        "submitting")),
         )).mappings().all()
         for row in rows:
-            attempt = conn.execute(select(attempts).where(
-                attempts.c.application_id == row.id,
-            )).mappings().first()
+            attempt = current_attempt(conn, row.id)
             uncertain = attempt and attempt.state == "sending"
             if attempt and attempt.state in {"sending", "claimed"}:
                 conn.execute(attempts.update().where(attempts.c.id == attempt.id).values(
@@ -566,5 +603,20 @@ def freeze_restored_queue(engine, now):
             outbox.c.data["type"].as_string() == "review_notice",
             outbox.c.status.in_(("queued", "notifying")),
         ).values(status="obsolete"))
+        preparations = conn.execute(select(outbox).where(
+            outbox.c.data["type"].as_string() == "controlled_preparation",
+            outbox.c.status.in_(("queued", "preparing")),
+        )).mappings().all()
+        for task in preparations:
+            try:
+                artifact = current_artifact(conn, task.data["artifact_id"])
+                if not conn.execute(select(applications.c.id).where(
+                    applications.c.job_id == artifact.job_id,
+                )).first():
+                    stage(conn, artifact.id, now, mode="demo",
+                          hold_reason="Restored queue requires owner review")
+            except ReviewConflict:
+                pass
+            conn.execute(outbox.update().where(outbox.c.id == task.id).values(status="held"))
         record_event(conn, "review.restore_frozen", None, now, affected=len(rows))
         return len(rows)

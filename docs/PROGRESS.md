@@ -4,6 +4,133 @@
 [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) supplies supporting
 requirements. See [the audit](AUDIT.md) for release gate evidence.
 
+## Isolated worker and review studio 2026-11-30
+
+- P5.1/P8.1. The controlled worker can delegate browser operations to a
+  credential-free service through a private Unix socket. The non-root browser
+  has its own synthetic loopback portal. Compose mounts its socket in the
+  review worker and adds a complete controlled-receipt check to CI.
+- P4.3/P4.8. The layout editor accepts bounded LaTeX templates with standard
+  section placeholders. Per-job saves are versioned, reuse current evidence
+  analysis, generate a new PDF, and invalidate pending review of the prior
+  version. Historical PDF and source remain available.
+- P4.6/P7.4. Manual screening previews can quote verified, current evidence
+  for recognized experience questions. The output remains a draft for owner
+  review. Matching feedback is recorded against the job and profile revisions.
+- P1.1/P1.6/P2.2. Added optional phone and HTTPS portfolio fields, explicit
+  revision-checked profile restore, and atomic enrollment from an employer CSV.
+- P1.4. Verified bullet tags can restrict a wording variant to a role.
+- P3.3/P3.6. Matching checks evidence excerpts against the exact provider
+  context and applies a database-backed concurrent matching limit.
+- P7.1. Owners can queue a test of the configured notification channel
+  without creating an application or starting a review deadline.
+- Local work still open includes broader provider task contracts and shared
+  budgeting across tasks, permitted real adapter implementations, and
+  release-grade dependency/privacy and recovery verification. The release
+  matrix also requires a Docker host, an authorized production provider and
+  sanctioned applicant portal, and independent installation evidence.
+
+## Approved page polling and custom style 2026-11-30
+
+- P2.2/P2.3. The existing discovery worker now polls explicitly approved
+  employer HTTPS pages with JobPosting data. It checks robots directives,
+  pins the connection to a validated public address, and preserves inventory
+  on partial responses or failures.
+- P3.1/P4.6. Matching can return a distinct ranking of cited evidence for
+  cover letters. Preview puts that evidence first and preserves the approved
+  wording. Other structured provider tasks remain open.
+- P4.3. The profile editor accepts bounded LaTeX font size and paragraph
+  spacing directives. The trusted renderer applies the parsed options and
+  records the style hash. General template and per-job source editing remain.
+- P5.1/P8.5. Added a non-root, networkless Compose browser acceptance check
+  that stages a synthetic PDF. It is included in CI configuration. The
+  deployed worker still needs an isolated browser execution interface for
+  real applicant-side preparation.
+- Verified 53 passing regression tests, the browser script in native Chrome,
+  the frontend build and type check, Ruff, and Compose configuration. The
+  browser image could not run here because the Docker engine was unavailable.
+
+## Discovery, material recovery, and operations 2026-11-30
+
+- P1.2. Added a bounded LaTeX text import that records original source
+  lines, extracts supported sections and list items, and creates drafts.
+- P2.2/P2.3. Added saved career page import for JobPosting JSON-LD and
+  owner-reviewed board suggestions. Imported vacancies retain provenance.
+  Partial snapshots preserve previous inventory.
+- P2.9/P3.5. Regions and work mode now affect preference fit unless the
+  owner explicitly requires them. Activating a replacement matching model
+  requeues current jobs and prevents obsolete matches, artifacts and
+  snapshots from driving the workflow. Existing history remains private.
+- P4.7. Transient compiler errors retry with bounded backoff. Owners can
+  requeue a current held résumé from the job compatibility view.
+- P7.4/P8.3/P9.3. Added a daily dashboard summary, worker shutdown handling,
+  and contribution and security guidance. Compose gives workers time to
+  finish bounded work on shutdown.
+- The SQLite and Chrome suite passed 49 tests with three skips. Disposable
+  PostgreSQL passed all 20 review cases. Frontend build and type checking,
+  mobile smoke, Ruff, and Compose configuration validation passed. The
+  focused regression verified private API no-store headers.
+- Open local implementation includes recurring generic source discovery,
+  editable custom template compilation, broader structured AI tasks,
+  and production browser isolation. Live writes still require a sanctioned
+  adapter target and explicit owner authorization.
+
+## Controlled workflow implementation 2026-11-30
+
+- P4.7/P5.8. A freshly seeded demo job flows through local matching, material
+  generation, durable form preparation, inbox review, and loopback receipt.
+  Preparation has fenced leases and bounded retries. It freezes exact fields,
+  approved answer provenance, and PDF hashes. Form changes can be prepared
+  again and receive a fresh review window.
+- P6/P8.3. Revision 0009 retains the history of pre-send cancellations and
+  permits a new reviewed intent only after a definite cancellation. Tests
+  cover the approval/timeout race, expired preparation leases, interrupted
+  sends, and due reminders with a notification backlog.
+- P2/P3. Added employer board enrollment, canonical vacancy grouping and
+  handoff deduplication, freshness settings, labeled matching outcomes, and
+  concurrent budget-reservation coverage using a fake provider.
+- P1/P4/P7. Added setup guidance, grouped import and duplicate/date review
+  suggestions, owner template selection, editable manual letters and answers,
+  and dashboard queue age and estimated matching spend.
+- P8/P9. Added clean-install demo and recovery instructions. CI now covers
+  the mobile dashboard smoke and the expanded controlled review suite. The
+  local browser smoke passed at a 390-pixel viewport. Full release-host and
+  live-adapter acceptance remain separate gates.
+- Verification passed 44 SQLite/Chrome tests, with two native TeX tests and
+  the PostgreSQL backup test skipped. The disposable PostgreSQL 18 review
+  suite passed all 19 cases, including the populated upgrade and backup/restore.
+  Ruff, `pip check`, frontend build/type check, and local Compose config passed.
+
+## Completion review 2026-11-30
+
+- Audited clean `main` at `fcad7fe`, confirmed public GitHub `main` matches,
+  and verified that this commit adds the MIT license. P9.1 is satisfied for
+  the existing repository, branch, visibility, and license.
+- [CI for the audited commit](https://github.com/Minjunkng/career-agent/actions/runs/46205040373)
+  passed locked installs, PostgreSQL review tests, Compose boot, container
+  PDF compilation, and the dashboard smoke check. A31 recovery and A33
+  unattended acceptance remain open. Local Compose config validation passed.
+- Fresh local locked installs, Ruff, `pip check`, the frontend build and type
+  check passed. Alembic reported `0008_import_provenance`. The synthetic
+  SQLite and Chrome suite passed 31 tests, with the two native TeX cases and
+  the PostgreSQL backup case skipped.
+- Next implementation slice is P4.7/P5.8. Connect current validated materials
+  to a durable preparation task on the controlled ATS, then verify the worker
+  flow from a synthetic discovery through review and a single confirmed receipt.
+  The existing timed-send test stages the prepared form directly.
+- P1–P4 still need complete onboarding and verified import, employer enrollment
+  and canonical vacancy/freshness policy, shared AI budgets and evaluation,
+  and full application materials with validated editing. P6–P9 still need
+  review race and failure coverage, mobile review and notification acceptance,
+  release-host recovery, security checks, a 24-hour unattended run, and an
+  independent documented install.
+- External dependencies are a Docker-capable release host, an owner-approved
+  OpenAI API key/model/budget for the synthetic paid smoke, an owner-controlled
+  notification destination and credentials if SMTP is selected, and a sanctioned
+  applicant portal with permission and explicit owner authorization for the
+  real preparation and submission scopes. A formal release requires owner
+  authorization. No paid AI or real application action ran in this review.
+
 ## Career import provenance slice
 
 - P1.2/P1.3 partial. Migration 0008 records owner-scoped import batches,

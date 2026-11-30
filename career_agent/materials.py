@@ -5,6 +5,8 @@ from unicodedata import normalize
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from career_agent.matching import terms
+
 Question = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
@@ -57,11 +59,39 @@ def plan_answer(question, job, bank, evidence, today):
     }
 
 
+def preview_answer(question, job, bank, evidence, today, claims):
+    resolved = plan_answer(question, job, bank, evidence, today)
+    if resolved["status"] != "held":
+        return resolved
+    inquiry = normalized_question(question.question)
+    for prefix in ("describe your experience with ", "tell us about your experience with ",
+                   "what experience do you have with "):
+        if inquiry.startswith(prefix):
+            subject = terms(inquiry.removeprefix(prefix))
+            break
+    else:
+        return resolved
+    if not subject:
+        return resolved
+    for claim in claims:
+        text = claim["text"]
+        refs = claim.get("evidence_revisions", {})
+        if (len(text) <= question.max_length and refs and subject <= terms(text)
+                and all(evidence.get(ref) == version for ref, version in refs.items())):
+            return {"question": question.question, "status": "draft_for_review", "value": text,
+                    "evidence_revisions": refs}
+    return resolved
+
+
 def preview_package(request, artifact, profile, job, bank, evidence, today):
     letter = None
     claims = artifact["verified_claims"]
     if request.cover_letter:
-        selected = claims[:3]
+        ranks = {ref: index for index, ref in enumerate(artifact.get("letter_evidence_order", []))}
+        selected = sorted(claims, key=lambda claim: min(
+            (ranks.get(ref, len(ranks)) for ref in claim.get("evidence_ids", [])),
+            default=len(ranks),
+        ))[:3]
         opening = (
             f"Dear {job['employer']} hiring team,\n\n"
             f"I am applying for the {job['title']} position. The following experience "
@@ -75,7 +105,8 @@ def preview_package(request, artifact, profile, job, bank, evidence, today):
         }
     return {
         "cover_letter": letter,
-        "answers": [plan_answer(field, job, bank, evidence, today) for field in request.questions],
+        "answers": [preview_answer(field, job, bank, evidence, today, claims)
+                    for field in request.questions],
         "resume_sha256": artifact["pdf_sha256"],
         "verified_claims": claims,
     }

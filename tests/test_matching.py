@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,7 @@ from career_agent.matching import (
     Budget,
     Findings,
     Requirement,
+    activate_match_config,
     analyze_once,
     assessments,
     evaluate,
@@ -45,6 +48,30 @@ def test_scoring_rejects_unknown_evidence_and_holds_unknown_mandatory():
             Findings(requirements=[example("verified")], resume_evidence_order=["uncited"]),
             "SQL required", [{"id": "verified"}, {"id": "uncited"}],
         )
+    with pytest.raises(ValueError, match="cover letter evidence ranking"):
+        evaluate(
+            Findings(requirements=[example("verified")], letter_evidence_order=["unsupported"]),
+            "SQL required", [{"id": "verified"}],
+        )
+    with pytest.raises(ValueError, match="evidence excerpt"):
+        evaluate(Findings(requirements=[example("verified", evidence_quotes=[
+            {"evidence_id": "verified", "text": "Invented experience"},
+        ])]), "SQL required", [{"id": "verified", "text": "Built SQL reports."}])
+
+
+@pytest.mark.parametrize(("level", "evidence_ids", "score", "eligibility"), [
+    ("direct", ["verified"], 100, "met"),
+    ("transferable", ["verified"], 75, "unknown"),
+    ("partial", ["verified"], 40, "unknown"),
+    ("missing", [], 0, "unmet"),
+    ("unknown", [], 0, "unknown"),
+], ids=["exact", "transferable", "partial", "missing", "unverified"])
+def test_labeled_mandatory_requirements(level, evidence_ids, score, eligibility):
+    assessment = evaluate(
+        Findings(requirements=[example("verified", level=level, evidence_ids=evidence_ids)]),
+        "SQL required", [{"id": "verified"}],
+    )
+    assert (assessment["score"], assessment["eligibility"]) == (score, eligibility)
 
 
 def test_role_aliases_and_rare_late_evidence_survive_retrieval():
@@ -63,6 +90,16 @@ def test_role_aliases_and_rare_late_evidence_survive_retrieval():
     results = select_evidence([*low, project], "Experience writing SQL queries")
     assert results[0]["id"] == "useful"
     assert results[0]["revision"] == 3 and "PostgreSQL" in results[0]["text"]
+
+
+def test_explicit_hard_preferences_and_soft_fit():
+    posting = {"title": "Analyst", "location": "Toronto", "work_mode": "onsite"}
+    profile = Profile(target_roles=["Analyst"], regions=["Vancouver"], work_mode="remote")
+    assert matches_preferences(profile, posting)
+    assert preference_fit(profile, posting) == 33
+    hard = profile.model_copy(update={"require_region": True, "require_work_mode": True})
+    assert not matches_preferences(hard, posting)
+    assert matches_preferences(hard, {"title": "Analyst"})
 
 
 def test_paid_smoke_checks_cost_before_provider_call():
@@ -89,18 +126,30 @@ def test_matching_worker_uses_only_verified_evidence_and_persists_usage(tmp_path
             "102": {"title": "Engineer", "description": "SQL required"},
         }, datetime.now(UTC))
 
+    started, release = Event(), Event()
+
     class Provider:
         model = "test-model"
 
         def assess(self, description, evidence):
             assert description == "SQL required"
             assert [fact["id"] for fact in evidence] == ["verified"]
+            started.set()
+            assert release.wait(timeout=5)
             return Findings(requirements=[example("verified")]), {
                 "input_tokens": 12, "output_tokens": 8,
             }
 
     budget = Budget("1", "2", "5")
-    assert analyze_once(engine, Provider(), 1, budget)
+    with ThreadPoolExecutor(1) as worker:
+        first = worker.submit(analyze_once, engine, Provider(), 1, budget)
+        try:
+            assert started.wait(timeout=5)
+            assert not analyze_once(engine, Provider(), 1, budget)
+            assert not analyze_once(engine, Provider(), 10, budget)
+        finally:
+            release.set()
+        assert first.result(timeout=5)
     assert not analyze_once(engine, Provider(), 1, budget)
     with engine.connect() as conn:
         assessment = conn.execute(select(assessments.c.data)).scalar_one()
@@ -112,3 +161,11 @@ def test_matching_worker_uses_only_verified_evidence_and_persists_usage(tmp_path
             "pending", "assessed", "quota",
         }
     assert not analyze_once(engine, Provider(), 2, Budget("0.001", "2", "5"))
+    provider = Provider()
+    provider.model = "replacement"
+    activate_match_config(engine, provider, False)
+    assert not analyze_once(engine, Provider(), 10, budget)
+    assert analyze_once(engine, provider, 10, budget)
+    with engine.connect() as conn:
+        versions = conn.execute(select(assessments.c.config_key)).scalars().all()
+        assert len(set(versions)) == 2

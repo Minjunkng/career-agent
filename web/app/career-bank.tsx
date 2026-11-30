@@ -6,8 +6,13 @@ import ImportReview from "./import-review";
 
 const kinds = ["experience", "education", "project", "skill", "accomplishment", "bullet", "answer"];
 type Profile = {
-  name: string; email: string; location: string; timezone: string;
+  name: string; email: string; phone: string; portfolio_url: string; location: string; timezone: string;
   target_roles: string[]; regions: string[]; work_mode: string;
+  automation_max_age_days: number; automation_allow_unknown_dates: boolean;
+  automation_allow_initial_backfill: boolean;
+  resume_template: "standard" | "compact" | null;
+  resume_style_source: string;
+  require_region: boolean; require_work_mode: boolean;
 };
 type Fact = {
   kind: string; title: string; text: string; provenance: string;
@@ -16,14 +21,18 @@ type Fact = {
 };
 type RecordView = Fact & { id: string; revision: number; state: string };
 type Bank = { profile: Profile; revision: number; records: RecordView[] };
-type SourceConfig = { adapter: string; board: string; employer: string; interval: number; enabled: boolean };
+type SourceConfig = { adapter: string; board: string; employer: string; interval: number;
+  enabled: boolean; page_url?: string };
 type SourceView = { id: string; config: SourceConfig; next_poll: string; health: { count?: number; last_success?: string; error?: string } };
-type JobView = { id: string; title: string; employer: string; location: string | null; url: string; open: boolean };
-type AssessmentView = { status: string; error: string | null;
+type JobView = { id: string; title: string; employer: string; location: string | null; url: string;
+  open: boolean; published_at?: string; first_seen?: string; application_readiness: string; source_count: number };
+type AssessmentView = { status: string; error: string | null; job_version?: number;
+  resume_style?: string; description?: string;
   resume: { id: string; status: string; error: string | null } | null;
   assessment: null | {
   score: number | null; eligibility: string; preference_fit?: number | null; requirements: Array<{
     quote: string; priority: string; level: string; evidence_ids: string[]; rationale: string;
+    evidence_quotes?: { evidence_id: string; text: string }[];
   }>;
 } };
 const field = "mt-1 block w-full rounded border border-[#9db7a9] bg-white px-3 py-2";
@@ -42,6 +51,8 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [sources, setSources] = useState<SourceView[]>([]);
+  const [boardProvider, setBoardProvider] = useState("greenhouse");
+  const [boardSuggestions, setBoardSuggestions] = useState<SourceConfig[]>([]);
   const [jobs, setJobs] = useState<JobView[]>([]);
   const [offset, setOffset] = useState(0);
   const [assessment, setAssessment] = useState<{ id: string; result: AssessmentView } | null>(null);
@@ -96,10 +107,46 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     const form = event.currentTarget;
     const values = Object.fromEntries(new FormData(form));
     void run(async () => {
-      await request("sources", "PUT", { ...values, interval: Number(values.interval), enabled: true });
+      await request("sources", "PUT", { ...values, interval: Number(values.interval), enabled: true,
+        page_polling_permitted: values.page_polling_permitted === "on" });
       form.reset();
+      setBoardProvider("greenhouse");
       await loadDiscovery(0);
     }, "Board registered. The worker will pick up the first scan.");
+  }
+
+  function enrollSources(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const boardUrls = String(values.get("board_urls")).split("\n").map((url) => url.trim()).filter(Boolean);
+    void run(async () => {
+      await request("sources/enroll", "POST", { employer: values.get("employer"), board_urls: boardUrls });
+      form.reset();
+      await loadDiscovery(0);
+    }, "Registered the supported board URLs for this employer.");
+  }
+
+  function enrollEmployerCSV(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    void run(async () => {
+      await request("sources/enroll-csv", "POST", { content: values.get("content") });
+      form.reset();
+      await loadDiscovery(0);
+    }, "Registered the boards in the employer list.");
+  }
+
+  function importCareerPage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form));
+    void run(async () => {
+      const result = await request("sources/page-snapshot", "POST", values);
+      setBoardSuggestions(result.suggested_boards);
+      await loadDiscovery(0);
+    }, "Career page imported.");
   }
 
   async function run(action: () => Promise<void>, message = "") {
@@ -120,6 +167,12 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
     void run(async () => {
       await request("profile?revision=" + bank.revision, "PUT", {
         ...profile, regions: list("regions"), target_roles: list("target_roles"),
+        automation_max_age_days: Number(form.get("automation_max_age_days")),
+        automation_allow_unknown_dates: form.has("automation_allow_unknown_dates"),
+        automation_allow_initial_backfill: form.has("automation_allow_initial_backfill"),
+        resume_template: form.get("resume_template") || null,
+        require_region: form.has("require_region"),
+        require_work_mode: form.has("require_work_mode"),
       });
       await load();
     }, "Profile saved.");
@@ -175,9 +228,11 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
         );
         await request("imports/records", "POST", {
           records, ...(sourceIds.some(Boolean) ? { source_ids: sourceIds } : {}),
+          ...(values.has("restore_profile") ? { profile: parsed.profile, profile_revision: bank?.revision } : {}),
         });
       } else {
-        await request("imports/resume-text", "POST", { text: content });
+        await request(importFormat === "latex" ? "imports/resume-latex" : "imports/resume-text",
+          "POST", { text: content });
       }
       form.reset();
       await load();
@@ -204,19 +259,31 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
         required value={token} onChange={(event) => setToken(event.target.value)} /></Field>
       <button className={button + " mt-3"} disabled={busy}>Sign in</button>
     </form> : <>
+      <nav aria-label="Set up your workspace" className={panel}>
+        <h2 className="text-xl font-semibold">Set up your workspace</h2>
+        <ul className="mt-2 flex flex-wrap gap-x-5 gap-y-3 text-sm">
+          <li><a href="#owner-profile" className="underline">{bank.profile.name ? "Edit profile" : "Add your profile"}</a></li>
+          <li><a href="#career-import" className="underline">Import and verify evidence</a>
+            {" · "}{bank.records.filter((item) => item.state === "verified").length} verified</li>
+          {canDiscover && <li><a href="#public-boards" className="underline">Configure sources</a>
+            {" · "}{sources.filter((source) => source.config.enabled).length} enabled</li>}
+          <li><a href="#application-review" className="underline">Review settings and worker health</a></li>
+        </ul>
+      </nav>
       <div className="mb-4 flex gap-4">
         <button type="button" className="underline" onClick={exportBank}>Export private JSON</button>
         <button type="button" className="underline" onClick={() => {
           setToken(""); setBank(null); setEditing(null); setError(""); setNotice("");
-          setSources([]); setJobs([]); setOffset(0); setAssessment(null); setResume(null);
+          setSources([]); setBoardSuggestions([]); setJobs([]); setOffset(0);
+          setAssessment(null); setResume(null);
         }}>Sign out</button>
       </div>
       <ApplicationReview request={request} token={token.trim()} timezone={bank.profile.timezone} />
-      <form key={bank.revision} className={panel} onSubmit={saveProfile}>
+      <form id="owner-profile" key={bank.revision} className={panel} onSubmit={saveProfile}>
         <h2 className="mb-3 text-xl font-semibold">Profile and job preferences</h2>
         <div className="grid gap-3 sm:grid-cols-2">
-          {(["name", "email", "location", "timezone"] as const).map((key) =>
-            <Field key={key} label={key.charAt(0).toUpperCase() + key.slice(1)}>
+          {(["name", "email", "phone", "portfolio_url", "location", "timezone"] as const).map((key) =>
+            <Field key={key} label={key === "portfolio_url" ? "Portfolio URL" : key.charAt(0).toUpperCase() + key.slice(1)}>
               <input className={field} name={key} defaultValue={bank.profile[key]} />
             </Field>)}
           <Field label="Target roles (comma-separated)"><input className={field} name="target_roles"
@@ -226,6 +293,27 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
           <Field label="Work mode"><select className={field} name="work_mode" defaultValue={bank.profile.work_mode}>
             {["any", "remote", "hybrid", "onsite"].map((mode) => <option key={mode}>{mode}</option>)}
           </select></Field>
+          <Field label="Maximum posting age for automation (days)"><input className={field}
+            name="automation_max_age_days" type="number" min={1} max={365} required
+            defaultValue={bank.profile.automation_max_age_days} /></Field>
+          <label className="flex items-center gap-2"><input type="checkbox"
+            name="automation_allow_unknown_dates" defaultChecked={bank.profile.automation_allow_unknown_dates} />
+            Allow postings with unknown publication dates</label>
+          <label className="flex items-center gap-2"><input type="checkbox"
+            name="automation_allow_initial_backfill" defaultChecked={bank.profile.automation_allow_initial_backfill} />
+            Allow initial board inventory</label>
+          <label className="flex items-center gap-2"><input type="checkbox" name="require_region"
+            defaultChecked={bank.profile.require_region} /> Require a preferred region</label>
+          <label className="flex items-center gap-2"><input type="checkbox" name="require_work_mode"
+            defaultChecked={bank.profile.require_work_mode} /> Require the selected work mode</label>
+          <Field label="Résumé template"><select className={field} name="resume_template"
+            defaultValue={bank.profile.resume_template ?? ""}>
+            <option value="">Use deployment default</option>
+            <option value="standard">Standard</option><option value="compact">Compact</option>
+          </select></Field>
+          <Field label="Custom LaTeX style"><textarea className={field} name="resume_style_source"
+            defaultValue={bank.profile.resume_style_source} rows={3} maxLength={1000}
+            placeholder={"\\documentclass[11pt]{article}\n\\setlength{\\parskip}{4pt}"} /></Field>
         </div>
         <button className={button + " mt-3"} disabled={busy}>Save profile</button>
       </form>
@@ -239,7 +327,9 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
           <Field label="Provenance"><input className={field} name="provenance" required defaultValue={fact?.provenance} /></Field>
           <Field label="Start date"><input className={field} name="started_on" type="date" defaultValue={fact?.started_on ?? ""} /></Field>
           <Field label="End date"><input className={field} name="ended_on" type="date" defaultValue={fact?.ended_on ?? ""} /></Field>
-          <Field label="Tags (comma-separated)"><input className={field} name="tags" defaultValue={fact?.tags.join(", ")} /></Field>
+          <Field label="Tags (comma-separated)"><input className={field} name="tags"
+            placeholder={fact?.kind === "bullet" ? "role: Inventory Analyst" : undefined}
+            defaultValue={fact?.tags.join(", ")} /></Field>
           <Field label="Answer reuse scope"><input className={field} name="reuse_scope" defaultValue={fact?.reuse_scope ?? ""} /></Field>
           <Field label="Answer valid until"><input className={field} name="valid_until" type="date" defaultValue={fact?.valid_until ?? ""} /></Field>
           <Field label="Supporting evidence"><select className={field} name="evidence_ids" multiple defaultValue={fact?.evidence_ids}>
@@ -253,13 +343,17 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
         <button className={button + " mt-3"} disabled={busy}>Save draft</button>
         {editing && <button className="ml-4 underline" type="button" onClick={() => setEditing(null)}>Cancel edit</button>}
       </form>
-      <form className={panel} onSubmit={importFacts}>
+      <form id="career-import" className={panel} onSubmit={importFacts}>
         <h2 className="mb-3 text-xl font-semibold">Import résumé or records</h2>
         <Field label="Format"><select className={field} value={importFormat}
           onChange={(event) => setImportFormat(event.target.value)}>
           <option value="text">Résumé text</option><option value="pdf">Résumé PDF</option>
           <option value="json">Structured JSON</option>
+          <option value="latex">LaTeX text</option>
         </select></Field>
+        {importFormat === "json" && <label className="mt-3 flex items-center gap-2">
+          <input type="checkbox" name="restore_profile" /> Replace profile settings from this export
+        </label>}
         <div className="mt-3">{importFormat === "pdf"
           ? <Field label="Résumé PDF"><input className={field} type="file" name="pdf" accept=".pdf" required /></Field>
           : <Field label="Paste content"><textarea className={field} name="content" required rows={4} /></Field>}
@@ -287,19 +381,59 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
         </ul>
       </section>
       {canDiscover && <>
-        <form onSubmit={saveSource} className={panel}>
+        <form id="public-boards" onSubmit={saveSource} className={panel}>
           <h2 className="mb-3 text-xl font-semibold">Add a public job board</h2>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Provider"><select name="adapter" className={field}>
+            <Field label="Provider"><select name="adapter" className={field}
+              value={boardProvider} onChange={(event) => setBoardProvider(event.target.value)}>
               <option value="greenhouse">Greenhouse</option><option value="lever">Lever</option>
               <option value="lever_eu">Lever EU</option><option value="ashby">Ashby</option>
+              <option value="career_page">Employer career page</option>
             </select></Field>
             <Field label="Public board identifier or URL"><input name="board" className={field} required /></Field>
             <Field label="Employer"><input name="employer" className={field} required /></Field>
             <Field label="Poll interval in minutes"><input name="interval" type="number" className={field}
               min={15} max={1440} defaultValue={60} required /></Field>
+            {boardProvider === "career_page" && <label className="flex items-center gap-2">
+              <input type="checkbox" name="page_polling_permitted" required />
+              The employer permits recurring reads of this public HTTPS page
+            </label>}
           </div>
           <button className={button + " mt-3"} disabled={busy}>Register board</button>
+        </form>
+        <form onSubmit={enrollSources} className={panel}>
+          <h2 className="mb-3 text-xl font-semibold">Enroll an employer’s public boards</h2>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Employer"><input name="employer" className={field} required maxLength={200} /></Field>
+            <Field label="Supported board URLs, one per line"><textarea name="board_urls" className={field}
+              required rows={3} maxLength={9000} /></Field>
+          </div>
+          <button className={button + " mt-3"} disabled={busy}>Enroll boards</button>
+        </form>
+        <form onSubmit={enrollEmployerCSV} className={panel}>
+          <h2 className="mb-3 text-xl font-semibold">Enroll an employer list</h2>
+          <Field label="Employer CSV"><textarea className={field} name="content" required
+            rows={4} maxLength={60000} placeholder="employer,board_url" /></Field>
+          <button className={button + " mt-3"} disabled={busy}>Enroll employer list</button>
+        </form>
+        <form onSubmit={importCareerPage} className={panel}>
+          <h2 className="mb-3 text-xl font-semibold">Import a public career page snapshot</h2>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Employer"><input name="employer" className={field} required maxLength={200} /></Field>
+            <Field label="Public page URL"><input name="page_url" type="url" className={field} required maxLength={2000} /></Field>
+          </div>
+          <Field label="Saved HTML with JobPosting data"><textarea name="html" className={field}
+            required rows={4} maxLength={512000} /></Field>
+          <button className={button + " mt-3"} disabled={busy}>Import snapshot</button>
+          {boardSuggestions.length > 0 && <ul className="mt-3">
+            {boardSuggestions.map((source) => <li key={source.adapter + ":" + source.board}>
+              <button className="underline" type="button" disabled={busy} onClick={() => void run(async () => {
+                await request("sources", "PUT", source);
+                await loadDiscovery(0);
+                setBoardSuggestions((old) => old.filter((entry) => entry !== source));
+              })}>Register {source.employer} · {source.adapter} · {source.board}</button>
+            </li>)}
+          </ul>}
         </form>
         <section className={panel}>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -309,7 +443,7 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
           </div>
           <ul className="divide-y divide-[#c8d5cc]">
             {sources.map(({ id, config, health, next_poll }) => <li key={id} className="py-3">
-              <p className="font-semibold">{config.employer} · {config.board}</p>
+              <p className="font-semibold break-all">{config.employer} · {config.page_url ?? config.board}</p>
               <p className="text-sm">{health.error ?? (health.count === undefined ?
                 "Waiting for first scan" : health.count + " postings at last successful scan")}</p>
               {config.enabled && <p className="text-sm">Next poll {new Date(next_poll).toLocaleString()}</p>}
@@ -325,6 +459,12 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
             {jobs.map((job) => <li key={job.id} className="py-3">
               <a href={job.url} className="underline" target="_blank" rel="noopener noreferrer">{job.title}</a>
               <p className="text-sm">{job.employer} · {job.location ?? "Location unavailable"} · {job.open ? "Open" : "Closed"}</p>
+              {job.source_count > 1 && <p className="text-sm">Listed by {job.source_count} sources</p>}
+              <p className="text-sm">Published {job.published_at && Number.isFinite(Date.parse(job.published_at)) ?
+                new Date(job.published_at).toLocaleDateString() : "date unknown"}
+                {job.first_seen && " · First seen " + new Date(job.first_seen).toLocaleDateString()}</p>
+              {job.open && job.application_readiness !== "eligible" &&
+                <p className="text-sm">Automation hold · {job.application_readiness.replaceAll("_", " ")}</p>}
               <button className="text-sm underline" type="button" disabled={busy}
                 onClick={() => void run(async () => {
                   const result = await request("jobs/" + job.id + "/assessment");
@@ -332,10 +472,46 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
                 })}>View compatibility</button>
               {assessment?.id === job.id && <div className="mt-2 rounded bg-[#f2f6f0] p-3 text-sm">
                 <p>{assessment.result.status}{assessment.result.error && " · " + assessment.result.error}</p>
+                {assessment.result.description && <details className="my-2">
+                  <summary>Posting description</summary>
+                  <p className="whitespace-pre-wrap break-words">{assessment.result.description}</p>
+                </details>}
+                {assessment.result.job_version && <form className="my-2"
+                  key={assessment.result.job_version} onSubmit={(event) => {
+                    event.preventDefault();
+                    const values = new FormData(event.currentTarget);
+                    void run(async () => {
+                      await request("jobs/" + job.id + "/resume-style", "PUT", {
+                        version: assessment.result.job_version, source: values.get("style"),
+                      });
+                      setResume(null);
+                      setAssessment({ id: job.id, result: await request("jobs/" + job.id + "/assessment") });
+                    }, "Résumé layout saved. The worker will generate the new version.");
+                  }}>
+                  <Field label="LaTeX style for this job"><textarea className={field} name="style"
+                    rows={3} maxLength={1000} defaultValue={assessment.result.resume_style ?? ""} /></Field>
+                  <button type="submit" className="underline" disabled={busy}>Save and regenerate résumé</button>
+                </form>}
+                {assessment.result.job_version && <form className="my-2" onSubmit={(event) => {
+                  event.preventDefault();
+                  const values = new FormData(event.currentTarget);
+                  void run(async () => {
+                    await request("jobs/" + job.id + "/assessment/feedback", "POST", {
+                      job_version: assessment.result.job_version, rating: values.get("rating"),
+                    });
+                  }, "Assessment feedback recorded.");
+                }}>
+                  <Field label="Assessment feedback"><select className={field} name="rating">
+                    <option value="useful">Useful</option><option value="missed_evidence">Missed evidence</option>
+                    <option value="incorrect_requirement">Incorrect requirement</option>
+                    <option value="filtered_out">Should have been assessed</option>
+                  </select></Field>
+                  <button type="submit" className="underline" disabled={busy}>Record feedback</button>
+                </form>}
                 {assessment.result.assessment && <>
                   <p>Score {assessment.result.assessment.score ?? "unavailable"} · Eligibility {assessment.result.assessment.eligibility}</p>
                   {assessment.result.assessment.preference_fit != null &&
-                    <p>Target-role fit {assessment.result.assessment.preference_fit}%</p>}
+                    <p>Preference fit {assessment.result.assessment.preference_fit}%</p>}
                   <ul className="mt-2 space-y-2">
                     {assessment.result.assessment.requirements.map((requirement) =>
                       <li key={requirement.quote}>
@@ -344,11 +520,19 @@ export default function CareerBank({ canDiscover }: { canDiscover: boolean }) {
                         {requirement.evidence_ids.map((id) => <p key={id}>
                           Evidence · {bank.records.find((row) => row.id === id)?.title ?? id}
                         </p>)}
+                        {requirement.evidence_quotes?.map((excerpt, index) =>
+                          <blockquote key={index} className="border-l pl-2">{excerpt.text}</blockquote>)}
                       </li>)}
                   </ul>
                 </>}
                 {assessment.result.resume && <div className="mt-3 border-t border-[#c8d5cc] pt-3">
                   <p>Résumé · {assessment.result.resume.error ?? assessment.result.resume.status}</p>
+                  {assessment.result.resume.status === "held" && <button className="underline"
+                    disabled={busy} onClick={() => void run(async () => {
+                      const path = "jobs/" + job.id;
+                      await request(path + "/artifacts/" + assessment.result.resume!.id + "/retry", "POST");
+                      setAssessment({ id: job.id, result: await request(path + "/assessment") });
+                    }, "Résumé queued for retry.")}>Retry résumé generation</button>}
                   {assessment.result.resume.status === "ready" && <button className="underline"
                     disabled={busy} onClick={() => void run(() => previewResume(job.id, assessment.result.resume!.id))}>
                     Preview PDF and LaTeX

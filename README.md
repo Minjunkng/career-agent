@@ -50,6 +50,9 @@ drafts. Apply verify or reject decisions together, or edit a draft in the
 career records and reopen its import batch. Structured exports preserve
 evidence links when reimported as a complete batch. Imported records always
 begin as drafts. Original PDF binaries are discarded after text extraction.
+The LaTeX text import accepts document sections, paragraphs and basic list
+items. It extracts draft text without compiling the source and preserves
+the original line for review.
 
 In live dry run, register a board slug or supported hosted board URL. The
 worker polls independently of the dashboard. Compose starts it alongside the
@@ -58,6 +61,23 @@ virtual environment and database settings. Use **Refresh results** to see
 source health and discovered jobs. For a read-only feed check, run
 `python -m career_agent.worker --smoke <adapter> <board>` with an approved board
 slug. The command does not write to the database.
+
+For other employer pages, paste saved HTML into **Import a public career
+page snapshot**. The importer reads bounded JobPosting JSON-LD and suggests
+recognized board links for owner approval. Later imports preserve previously
+seen postings absent from the supplied page. Regions and work mode influence
+preference fit by default. Select **Require** on the profile for a strict
+preference.
+
+To enroll several employers at once, use **Enroll an employer list** with
+CSV headers `employer,board_url`. Each URL must point to a recognized public
+board. Existing registered boards keep their settings.
+
+For a public employer page that permits recurring reads, choose **Employer
+career page** under **Add a public job board**, enter its HTTPS page URL,
+and confirm permission. The worker checks robots rules before requesting
+the page. It polls the enrolled page on the normal source schedule and
+keeps the previous inventory when the response is incomplete or unavailable.
 
 For paid matching, configure `OPENAI_API_KEY`, a structured-output-capable
 `CAREER_AGENT_MATCH_MODEL`, `CAREER_AGENT_MATCH_DAILY_LIMIT` (1–100),
@@ -71,7 +91,7 @@ starting paid matching. Without AI configuration it continues public discovery
 and keeps the jobs queued.
 
 With an authorized key, model and budget configured, run
-\`python -m career_agent.worker --paid-ai-smoke\` for one bounded synthetic
+`python -m career_agent.worker --paid-ai-smoke` for one bounded synthetic
 request. This command may incur a charge and sends no profile information.
 
 ### Compile résumés with the native worker
@@ -93,6 +113,31 @@ Open **View compatibility** to preview PDF and LaTeX. The materials preview
 also creates a cover-letter draft on request and checks supplied screening
 questions against approved answers. Use `global`, `employer: Name` or
 `role: Title` for answer reuse scope.
+The career profile can choose the versioned standard or compact template.
+**Custom LaTeX style** accepts an article document-class font size of 10,
+11, or 12 pt and optional paragraph spacing from 0 to 8 pt. The renderer
+applies these settings to the trusted template. Saved style changes produce
+new résumé versions after matching and compilation.
+Open a job's compatibility view to override the layout for that posting.
+Standard section declarations control the order. Saving creates a new
+version, preserves the previous PDF, and requires fresh review.
+The editor also accepts a template with approved placeholders, for example
+
+~~~tex
+\documentclass[11pt]{article}
+\begin{document}
+{{contact}}
+{{skill}}
+{{experience}}
+\end{document}
+~~~
+
+Available section placeholders are `{{experience}}`, `{{education}}`, `{{project}}`,
+`{{skill}}`, `{{accomplishment}}` and `{{bullet}}`. The renderer appends
+verified sections omitted from the order. To scope a verified résumé bullet,
+add a tag such as `role: Software Developer`.
+If a current résumé is held after a compiler failure, select **Retry résumé
+generation** from its compatibility view after correcting the issue.
 
 The Compose materials profile adds a dedicated renderer and a networkless
 compiler. Run `docker compose --profile materials up --build --wait` to
@@ -131,6 +176,40 @@ application keeps ambiguous attempts for reconciliation without another send.
 Automatic submission is off by default and limited to demo-mode, loopback
 fixture jobs. Live dry run offers manual handoff, and `live_enabled` remains
 guarded pending a permitted live adapter and production acceptance.
+
+### Run the controlled worker demo
+
+Use a newly migrated, disposable demo database. Configure a private owner
+token and the native compiler as above. Install the locked browser test
+dependencies and a supported Chromium browser once.
+
+```powershell
+python -m pip install -r requirements-browser.lock
+python -m playwright install chromium
+New-Item -ItemType Directory -Force runtime | Out-Null
+$env:DATABASE_URL = "sqlite:///runtime/controlled-demo.db"
+$env:CAREER_AGENT_MODE = "demo"
+$env:CAREER_AGENT_CONTROLLED_ATS_ORIGIN = "http://127.0.0.1:3210"
+python -m alembic upgrade head
+python -m career_agent.worker --seed-controlled-demo
+```
+
+Start `python -m career_agent.demo_portal` and `python -m career_agent.worker`
+in separate terminals. Use the same database and mode for the worker and
+your API. Keep the portal running for receipt lookup. The worker ranks the
+seeded posting locally, compiles a PDF, fills an approved sample answer, and
+creates an inbox review without paid AI. Sign in and open **Applications and
+activity** to inspect the exact package. Approve the controlled submission to
+complete the demo immediately, or enable the 24-hour policy before preparation
+to exercise the deadline. A policy change during review requires fresh form
+preparation. The local portal keeps only synthetic receipts in memory. Career
+Agent persists its confirmed receipts in the demo database.
+
+To verify this workflow with an accelerated clock after a clean install, set
+`CAREER_AGENT_BROWSER_TEST_CHANNEL=chromium` and run `python -m pytest -q`.
+Run `python -m scripts.smoke_career_bank` after the frontend build to exercise
+the signed-in dashboard at a mobile viewport. Set `SMOKE_BROWSER_CHANNEL`
+to `chromium` for the Playwright-managed browser or `chrome` for installed Chrome.
 
 See [the production completion plan](COMPLETION_PLAN_V3.md),
 [the supporting requirements](IMPLEMENTATION_PLAN.md),

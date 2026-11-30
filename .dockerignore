@@ -1,10 +1,13 @@
 **
 !Dockerfile
 !Dockerfile.tex
+!Dockerfile.browser
 !scripts/
 !scripts/tex_seed.tex
 !scripts/tex_compiler.py
+!scripts/smoke_isolated_browser.py
 !requirements.lock
+!requirements-browser.lock
 !career_agent/
 !career_agent/*.py
 !alembic.ini

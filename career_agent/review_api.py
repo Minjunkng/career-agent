@@ -1,3 +1,4 @@
+from hashlib import sha256
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Response
@@ -5,12 +6,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from career_agent.knowledge import Profile, profile_row, records
-from career_agent.materials import PreviewRequest, preview_package
+from career_agent.materials import PreviewRequest, Question, normalized_question, preview_package
+from career_agent.preparation import requeue_controlled
 from career_agent.review import (
     ReviewConflict,
     application,
     current_artifact,
     decide,
+    enqueue_channel_test,
     now_utc,
     policy,
     snapshot,
@@ -39,9 +42,21 @@ class Outcome(BaseModel):
     outcome: Literal["submitted_manually", "interview", "rejected", "offer", "withdrawn"]
 
 
+class PrepareAgain(BaseModel):
+    version: int = Field(ge=1)
+    snapshot_id: str
+
+
+class ManualAnswer(BaseModel):
+    question: Question
+    value: str = Field(min_length=1, max_length=16000)
+
+
 class ManualMaterials(PreviewRequest):
     version: int = Field(ge=1)
     artifact_id: str
+    cover_letter_text: str | None = Field(default=None, max_length=12000)
+    edited_answers: list[ManualAnswer] = Field(default_factory=list, max_length=30)
 
 
 def review_router(owner, mode):
@@ -109,8 +124,34 @@ def review_router(owner, mode):
                      if fact.kind not in {"bullet", "answer"}},
                     now.date(),
                 )
+                questions = {normalized_question(field.question): field for field in body.questions}
+                edits = {normalized_question(field.question): field.value.strip()
+                         for field in body.edited_answers}
+                if (len(edits) != len(body.edited_answers) or len(questions) != len(body.questions)
+                        or any(key not in questions or not value
+                               or len(value) > questions[key].max_length
+                               for key, value in edits.items())):
+                    raise ReviewConflict("Each edited answer must fit a unique listed question")
+                if body.cover_letter_text and (letter := body.cover_letter_text.strip()):
+                    package["cover_letter"] = {"text": letter, "status": "owner_edit",
+                                               "sha256": sha256(letter.encode()).hexdigest()}
+                for index, answer in enumerate(package["answers"]):
+                    key = normalized_question(answer["question"])
+                    if key in edits:
+                        package["answers"][index] = {"question": answer["question"],
+                                                     "status": "owner_edit", "value": edits[key]}
                 stage(conn, body.artifact_id, now, materials=package)
                 return {"id": ident, "status": "manual"}
+        except ReviewConflict as error:
+            raise HTTPException(409, str(error)) from None
+
+    @router.post("/applications/{ident}/prepare")
+    def prepare_again(ident: str, body: PrepareAgain):
+        if mode != "demo":
+            raise HTTPException(409, "Form preparation is restricted to the controlled test portal")
+        try:
+            return requeue_controlled(database(database_url()), ident, body.version,
+                                      body.snapshot_id, now_utc())
         except ReviewConflict as error:
             raise HTTPException(409, str(error)) from None
 
@@ -152,6 +193,12 @@ def review_router(owner, mode):
                 for row in conn.execute(select(events).order_by(events.c.id.desc()).limit(50))
                 .mappings()
             ]
+
+    @router.post("/operations/notification-test", status_code=202)
+    def test_notification():
+        if not enqueue_channel_test(database(database_url()), now_utc()):
+            raise HTTPException(409, "A notification test was already requested this UTC hour")
+        return {"status": "queued"}
 
     @router.get("/operations")
     def read_operations(response: Response):

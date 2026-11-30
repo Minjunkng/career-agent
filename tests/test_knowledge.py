@@ -42,7 +42,9 @@ def test_owner_career_bank_persists_and_requires_explicit_verification(tmp_path,
     assert reviewed["state"] == "verified" and reviewed["revision"] == 2
     restarted = TestClient(create_app(FakeProvider(), settings), headers=HEADERS)
     assert restarted.get("/api/experience").json() == [reviewed]
-    assert restarted.get("/api/profile").json()["profile"]["name"] == "Synthetic Owner"
+    saved_profile = restarted.get("/api/profile")
+    assert saved_profile.headers["Cache-Control"] == "no-store"
+    assert saved_profile.json()["profile"]["name"] == "Synthetic Owner"
     assert restarted.put(path + "?revision=1", json=fact).status_code == 409
     edited = restarted.put(path + "?revision=2", json={**fact, "text": "Corrected."}).json()
     assert edited["state"] == "draft"
@@ -135,6 +137,67 @@ def test_import_review_preserves_original_and_applies_decisions_atomically(tmp_p
     assert [row["state"] for row in reviewed] == ["verified", "retired"]
     restarted = TestClient(create_app(FakeProvider(), apps), headers=HEADERS)
     assert restarted.get(path).json()["entries"][1]["record"]["state"] == "retired"
+
+
+def test_grouped_resume_import_keeps_original_heading_and_flags_duplicate(tmp_path, monkeypatch):
+    url = f"sqlite:///{(tmp_path / 'grouped.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    command.upgrade(Config("alembic.ini"), "head")
+    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    original = client.post("/api/experience", json={
+        "kind": "experience", "title": "Inventory Analyst", "organization": "Example Labs",
+        "text": "Created inventory reports.", "provenance": "Synthetic owner entry",
+    }).json()
+    added = client.post("/api/imports/resume-text", json={
+        "text": "Experience:\nInventory Analyst | Example Labs\n  Created inventory reports."
+                "\n\nSkills\nSQL"
+    })
+    assert added.status_code == 201
+    _, experience, skill = added.json()
+    assert experience["organization"] == "Example Labs" and experience["state"] == "draft"
+    assert skill["kind"] == "skill" and skill["organization"] is None
+    [batch] = client.get("/api/imports/batches").json()
+    _, grouped, _ = client.get("/api/imports/batches/" + batch["id"]).json()["entries"]
+    assert grouped["source"]["heading"]["text"] == "Experience:"
+    assert grouped["source"]["text"] == "  Created inventory reports."
+    assert grouped["suggestions"] == [{
+        "kind": "duplicate", "id": original["id"], "title": "Inventory Analyst",
+    }]
+
+
+def test_latex_import_preserves_source_and_rejects_unsupported_body_commands(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'latex.db').as_posix()}")
+    command.upgrade(Config("alembic.ini"), "head")
+    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    source = "\n".join([
+        r"\documentclass{article}", r"\begin{document}", r"\section*{Skills}",
+        r"\textbf{SQL} \& reporting", r"\end{document}",
+    ])
+    path = "/api/imports/resume-latex"
+    rejected = source.replace(r"\textbf{SQL}", r"\input{local-file}")
+    assert client.post(path, json={"text": rejected}).status_code == 422
+    imported = client.post(path, json={"text": source})
+    assert imported.status_code == 201
+    assert imported.json()[0]["text"] == "SQL & reporting"
+    [batch] = client.get("/api/imports/batches").json()
+    [entry] = client.get("/api/imports/batches/" + batch["id"]).json()["entries"]
+    assert entry["source"]["latex_source"] == r"\textbf{SQL} \& reporting"
+    assert entry["record"]["state"] == "draft" and entry["record"]["kind"] == "skill"
+
+
+def test_portable_profile_restore_checks_explicit_revision(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'portable.db').as_posix()}")
+    command.upgrade(Config("alembic.ini"), "head")
+    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    data = {"records": [], "profile_revision": 0, "profile": {
+        "name": "Synthetic Owner", "phone": "+1 555 0100",
+        "portfolio_url": "https://portfolio.example",
+    }}
+    assert client.post("/api/imports/records", json=data).status_code == 201
+    assert client.post("/api/imports/records", json=data).status_code == 409
+    saved = client.get("/api/profile").json()
+    assert saved["revision"] == 1
+    assert saved["profile"]["portfolio_url"] == "https://portfolio.example"
 
 
 def test_structured_import_remaps_exported_evidence_links(tmp_path, monkeypatch):

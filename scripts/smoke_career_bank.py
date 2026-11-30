@@ -7,11 +7,22 @@ import shutil
 import subprocess
 import sys
 import time
+from base64 import b64encode
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
 from playwright.sync_api import expect, sync_playwright
+from pypdf import PdfWriter
+from sqlalchemy import select
+
+from career_agent.discovery import record_postings, stamp
+from career_agent.documents import artifacts
+from career_agent.knowledge import profile_row
+from career_agent.review import now_utc, stage_manual_once
+from career_agent.storage import database, jobs, transaction
 
 
 def ready(url):
@@ -45,7 +56,8 @@ def check_browser(env):
     ]
     with process(web, env, "web"), sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=os.getenv("SMOKE_BROWSER_CHANNEL", "chrome"))
-        page = browser.new_page()
+        page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True,
+                                has_touch=True)
 
         def sign_in():
             page.goto(dashboard)
@@ -91,8 +103,46 @@ def check_browser(env):
             entry = career_records.get_by_role("listitem").filter(has_text="Inventory reporting")
             expect(entry).to_contain_text("verified")
             expect(entry).to_contain_text("Validated inventory using SQL.")
+            engine = database(env["DATABASE_URL"])
+            try:
+                seed_manual_review(engine)
+            finally:
+                engine.dispose()
+            page.get_by_role("button", name="Load applications").click()
+            page.get_by_role("button", name="Synthetic review · Example Labs").click()
+            review = page.get_by_role("region", name="Applications and activity")
+            handoff = review.get_by_text("Continue this application on the employer site.")
+            expect(handoff).to_be_visible()
+            review.get_by_role("button", name="Review exact PDF and LaTeX").click()
+            expect(review.get_by_title("Reviewed application PDF")).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
         browser.close()
-    print("Owner profile and verified evidence persisted across API restart.")
+    print("Owner persistence, import review and mobile application review passed.")
+
+
+def seed_manual_review(engine):
+    now = now_utc()
+    binary = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(612, 792)
+    writer.write(binary)
+    pdf = binary.getvalue()
+    tex = "Synthetic review source"
+    with transaction(engine) as conn:
+        record_postings(conn, "smoke", {"review": {
+            "title": "Synthetic review", "employer": "Example Labs", "description": "SQL",
+            "url": "https://example.invalid/review",
+        }}, now)
+        job = conn.execute(select(jobs).where(jobs.c.source == "smoke")).mappings().one()
+        conn.execute(artifacts.insert().values(
+            id="smoke-review", job_id=job.id, job_version=job.version,
+            profile_revision=profile_row(conn).revision, status="ready", config_key="smoke",
+            data={"generated_at": stamp(now), "pdf": b64encode(pdf).decode(), "tex": tex,
+                  "pdf_sha256": sha256(pdf).hexdigest(),
+                  "tex_sha256": sha256(tex.encode()).hexdigest(),
+                  "verified_claims": []},
+        ))
+    assert stage_manual_once(engine, now)
 
 
 def main():

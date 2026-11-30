@@ -6,6 +6,8 @@
 | Lever global | Public Postings API | Pending | Pending |
 | Lever EU | Public Postings API, fixture-tested | Pending | Pending |
 | Ashby | Public Posting API, listed jobs only | Pending | Pending |
+| Saved employer page | Owner-supplied JobPosting JSON-LD and board-link suggestions | Manual handoff | Manual handoff |
+| Approved employer page | Scheduled HTTPS JobPosting reads with robots and DNS checks | Manual handoff | Manual handoff |
 
 Discovery reads the configured public provider host. It does not contact
 application endpoints. Board identifiers are validated and hosted URLs are
@@ -15,7 +17,24 @@ does not confer preparation or submission permission on any source above.
 Recurring polls default to 60 minutes with a minimum of 15 minutes. Errors
 back off and preserve the last good inventory. The worker waits for a complete
 validated feed before marking missing jobs closed. Identity is currently
-source-scoped, so a vacancy syndicated on different boards can appear twice.
+source-scoped in storage. Discovery groups current observations by matching
+employer/requisition ID or normalized posting URL after successful polls.
+Application handoff also checks immutable snapshot identities for duplicates.
+Publication age, unknown dates, and initial backfill are visible in the
+dashboard's automation-readiness status. Owners can enroll several known
+public board URLs for one employer from the dashboard.
+
+Saved career pages are import snapshots. The server parses the supplied HTML
+locally, retains provenance, and preserves postings omitted in a later import.
+The format is [Schema.org JobPosting](https://schema.org/JobPosting).
+
+Recurring page sources require owner confirmation of employer permission.
+The adapter connects directly to a checked public address, validates TLS
+against the configured hostname, and rejects redirects and non-public or
+mixed DNS answers. It reads one page and its robots policy only, with bounded
+response sizes. It honors any matching disallow and holds rules it cannot
+interpret conservatively. Absence from the page does not prove closure.
+Robots guidance follows the [Robots Exclusion Protocol](https://www.rfc-editor.org/rfc/rfc9309.html).
 
 On 2026-11-28, two runs of the independent worker processed 771 Greenhouse and
 305 Lever postings in a disposable SQLite database. The second cycle was made

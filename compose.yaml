@@ -55,6 +55,7 @@ services:
         condition: service_healthy
   worker:
     build: .
+    stop_grace_period: 90s
     restart: unless-stopped
     environment: &worker_environment
       <<: *database_environment
@@ -66,12 +67,14 @@ services:
         condition: service_healthy
   analysis-worker:
     build: .
+    stop_grace_period: 90s
     restart: unless-stopped
     environment:
       <<: *worker_environment
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       CAREER_AGENT_MATCH_MODEL: ${CAREER_AGENT_MATCH_MODEL:-}
       CAREER_AGENT_MATCH_DAILY_LIMIT: ${CAREER_AGENT_MATCH_DAILY_LIMIT:-0}
+      CAREER_AGENT_MATCH_CONCURRENCY: ${CAREER_AGENT_MATCH_CONCURRENCY:-1}
       CAREER_AGENT_AI_MONTHLY_USD: ${CAREER_AGENT_AI_MONTHLY_USD:-}
       CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION:-}
       CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION: ${CAREER_AGENT_MATCH_OUTPUT_USD_PER_MILLION:-}
@@ -81,6 +84,7 @@ services:
         condition: service_healthy
   review-worker:
     build: .
+    stop_grace_period: 90s
     restart: unless-stopped
     environment:
       <<: *worker_environment
@@ -118,6 +122,7 @@ services:
       retries: 6
   materials-worker:
     profiles: ["materials"]
+    stop_grace_period: 90s
     build: .
     restart: unless-stopped
     environment:
@@ -136,6 +141,74 @@ services:
         condition: service_healthy
       tex-compiler:
         condition: service_healthy
+  browser-check:
+    profiles: ["browser-check"]
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    pids_limit: 96
+    shm_size: 128m
+    tmpfs:
+      - /tmp:size=128m,mode=1777,nosuid,nodev
+  controlled-browser:
+    profiles: ["controlled"]
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    command: ["python", "-m", "career_agent.isolated_browser"]
+    environment:
+      CAREER_AGENT_CONTROLLED_BROWSER_SOCKET: /relay/browser.sock
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    pids_limit: 96
+    shm_size: 128m
+    tmpfs:
+      - /tmp:size=128m,mode=1777,nosuid,nodev
+    volumes:
+      - browser-relay:/relay
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; c=httpx.Client(transport=httpx.HTTPTransport(uds='/relay/browser.sock'),timeout=2); c.get('http://browser/health').raise_for_status()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  controlled-seed:
+    profiles: ["controlled"]
+    build: .
+    environment: &controlled_environment
+      <<: *database_environment
+      CAREER_AGENT_MODE: demo
+      CAREER_AGENT_CONTROLLED_BROWSER_SOCKET: /relay/browser.sock
+    command: ["python", "-m", "career_agent.worker", "--seed-controlled-demo"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  controlled-worker:
+    profiles: ["controlled"]
+    build: .
+    stop_grace_period: 90s
+    environment:
+      <<: *controlled_environment
+      CAREER_AGENT_TEX_SPOOL: /spool
+    command: ["python", "-m", "career_agent.worker"]
+    volumes:
+      - browser-relay:/relay
+      - tex-spool:/spool
+    depends_on:
+      controlled-seed:
+        condition: service_completed_successfully
+      controlled-browser:
+        condition: service_healthy
+      tex-compiler:
+        condition: service_healthy
 volumes:
   postgres:
   tex-spool:
+  browser-relay:

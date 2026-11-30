@@ -5,8 +5,10 @@ import { useState } from "react";
 type Batch = { id: string; format: string; created_at: string; records: number };
 type Entry = {
   position: number;
-  source: { text: string; page?: number | null; line?: number };
-  record: { id: string; title: string; text: string; state: string; revision: number };
+  source: { text: string; page?: number | null; line?: number; heading?: { text: string };
+    latex_source?: string };
+  record: { id: string; title: string; text: string; state: string; revision: number; organization?: string };
+  suggestions: { kind: string; id: string; title: string }[];
 };
 type Detail = { id: string; entries: Entry[] };
 type Decision = "verify" | "retire";
@@ -74,16 +76,23 @@ export default function ImportReview({ request, onSaved }: {
         await Promise.all([onSaved(), open(detail.id)]);
       });
     }}>
-      {detail.entries.map(({ source, record, position }) => <fieldset key={record.id}
+      {detail.entries.map(({ source, record, position, suggestions }) => <fieldset key={record.id}
         className="rounded border p-3">
         <legend className="px-1 font-semibold">{record.title} · {record.state}</legend>
         <div className="grid gap-3 sm:grid-cols-2">
           <div><h3 className="font-semibold">Original segment {position}
             {source.page != null && " · page " + source.page}</h3>
-            <p className="whitespace-pre-wrap break-words">{source.text}</p></div>
+            {source.heading && <p className="text-sm">Section · {source.heading.text}</p>}
+            <p className="whitespace-pre-wrap break-words">{source.latex_source ?? source.text}</p></div>
           <div><h3 className="font-semibold">Current record</h3>
+            {record.organization && <p className="text-sm">{record.organization}</p>}
             <p className="whitespace-pre-wrap break-words">{record.text}</p></div>
         </div>
+        {suggestions.length > 0 && <ul className="mt-2 text-sm">
+          {suggestions.map((item) => <li key={item.kind + item.id}>
+            {item.kind === "duplicate" ? "Possible duplicate" : "Check dates"} · {item.title}
+          </li>)}
+        </ul>}
         {record.state === "draft" && <label className="mt-2 block">
           Decision{" "}
           <select value={decisions[record.id] ?? ""} disabled={busy} onChange={(event) => {

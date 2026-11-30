@@ -1,0 +1,14 @@
+FROM python:3.14-slim
+WORKDIR /app
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright HOME=/tmp
+COPY requirements.lock requirements-browser.lock ./
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && python -m pip install --no-cache-dir -r requirements.lock -r requirements-browser.lock \
+    && python -m playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright \
+    && rm -rf /var/lib/apt/lists/*
+COPY career_agent/ career_agent/
+COPY scripts/smoke_isolated_browser.py scripts/
+RUN mkdir /relay && chown 65532:65532 /relay && chmod 770 /relay
+USER 65532:65532
+CMD ["python", "-m", "scripts.smoke_isolated_browser"]

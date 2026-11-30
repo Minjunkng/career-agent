@@ -1,9 +1,11 @@
+import re
 from base64 import b64decode
 from binascii import Error as Base64Error
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from io import BytesIO
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -68,6 +70,56 @@ import_segments = Table(
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Body = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 Kind = Literal["experience", "education", "project", "skill", "accomplishment", "bullet", "answer"]
+RESUME_SECTIONS = {
+    "experience": "Experience", "accomplishment": "Achievements", "bullet": "Relevant experience",
+    "project": "Projects", "education": "Education", "skill": "Skills",
+}
+
+
+def resume_template_lines(source):
+    lines = [line.strip() for line in source.splitlines()
+             if line.strip() and not line.lstrip().startswith("%")]
+    begin, end = r"\begin{document}", r"\end{document}"
+    if begin not in lines and end not in lines:
+        return lines
+    if lines.count(begin) != 1 or lines.count(end) != 1 or lines[-1] != end:
+        raise ValueError("Supply one complete LaTeX template")
+    position = lines.index(begin)
+    body = lines[position + 1:-1]
+    if not body or body[0] != "{{contact}}":
+        raise ValueError("Put the contact placeholder first in the template")
+    sections = []
+    for slot in body[1:]:
+        match = re.fullmatch(r"\{\{([a-z]+)\}\}", slot)
+        if not match or match[1] not in RESUME_SECTIONS:
+            raise ValueError("Use supported résumé section placeholders")
+        sections.append(r"\section*{" + RESUME_SECTIONS[match[1]] + "}")
+    return [*lines[:position], *sections]
+
+
+def resume_style(source):
+    rules = {
+        "size": r"\\documentclass\[(10|11|12)pt\]\{article\}",
+        "spacing": r"\\setlength\{\\parskip\}\{([0-8])pt\}",
+    }
+    result = {}
+    for line in resume_template_lines(source):
+        if line.startswith(r"\section*{"):
+            match = re.fullmatch(r"\\section\*\{([^{}]+)\}", line)
+            sections = result.setdefault("sections", [])
+            if not match or match[1] not in RESUME_SECTIONS.values() or match[1] in sections:
+                raise ValueError("Use unique standard résumé section names")
+            sections.append(match[1])
+            continue
+        for key, rule in rules.items():
+            if match := re.fullmatch(rule, line):
+                if key in result:
+                    raise ValueError("Set each résumé style option once")
+                result[key] = int(match[1])
+                break
+        else:
+            raise ValueError("Use an article font size or a paragraph spacing between 0 and 8pt")
+    return result
 
 
 class Profile(BaseModel):
@@ -75,11 +127,34 @@ class Profile(BaseModel):
 
     name: str = Field(default="", max_length=200)
     email: str = Field(default="", max_length=254, pattern=r"^(?:[^\s@]+@[^\s@]+\.[^\s@]+)?$")
+    phone: str = Field(default="", max_length=50, pattern=r"^[0-9+(). x-]*$")
+    portfolio_url: str = Field(default="", max_length=300)
     location: str = Field(default="", max_length=200)
     timezone: str = Field(default="UTC", max_length=80)
     target_roles: list[Label] = Field(default_factory=list, max_length=30)
     regions: list[Label] = Field(default_factory=list, max_length=30)
     work_mode: Literal["any", "remote", "hybrid", "onsite"] = "any"
+    require_region: bool = False
+    require_work_mode: bool = False
+    automation_max_age_days: int = Field(default=30, ge=1, le=365)
+    automation_allow_unknown_dates: bool = False
+    automation_allow_initial_backfill: bool = False
+    resume_template: Literal["standard", "compact"] | None = None
+    resume_style_source: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_resume_style(self):
+        resume_style(self.resume_style_source)
+        return self
+
+    @model_validator(mode="after")
+    def validate_portfolio(self):
+        if self.portfolio_url:
+            link = urlsplit(self.portfolio_url)
+            if (link.scheme != "https" or not link.hostname or link.username or link.password
+                    or any(ord(char) <= 32 or char == "\\" for char in self.portfolio_url)):
+                raise ValueError("Use an HTTPS portfolio URL without credentials")
+        return self
 
     @model_validator(mode="after")
     def validate_timezone(self):
@@ -115,11 +190,17 @@ class Fact(BaseModel):
 
 
 class Import(BaseModel):
-    records: list[Fact] = Field(min_length=1, max_length=200)
+    records: list[Fact] = Field(max_length=200)
     source_ids: list[UUID | None] | None = Field(default=None, max_length=200)
+    profile: Profile | None = None
+    profile_revision: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_source_ids(self):
+        if (self.profile is None) != (self.profile_revision is None):
+            raise ValueError("Provide the current profile revision when restoring profile settings")
+        if not self.records and self.profile is None:
+            raise ValueError("Provide career records or an explicitly selected profile")
         if self.source_ids is not None:
             ids = [ident for ident in self.source_ids if ident is not None]
             if len(self.source_ids) != len(self.records) or len(ids) != len(set(ids)):
@@ -176,13 +257,16 @@ def view(row):
     return {**row["data"], "id": row["id"], "revision": row["revision"], "state": row["state"]}
 
 
-def save_fact(connection, fact, record_id, revision, state, *, insert=False, notify=True):
+def save_fact(connection, fact, record_id, revision, state, *, insert=False, notify=True,
+              allow_duplicate_draft=False):
     data = fact.model_dump(mode="json")
     fingerprint = sha256(fact.model_dump_json().encode()).hexdigest()
     if state != "retired" and connection.execute(select(records.c.id).where(
         records.c.fingerprint == fingerprint, records.c.id != record_id,
     )).first():
-        raise HTTPException(409, "This career record already exists")
+        if not allow_duplicate_draft or state != "draft":
+            raise HTTPException(409, "This career record already exists")
+        fingerprint = None
     values = {
         "kind": fact.kind, "revision": revision, "state": state, "data": data,
         "fingerprint": fingerprint if state != "retired" else None,
@@ -256,13 +340,100 @@ def save_import(conn, format, source_hash, entries, *, source_ids=None):
             fact = fact.model_copy(update={"evidence_ids": [
                 remapped[ref] for ref in fact.evidence_ids
             ]})
-        result.append(save_fact(conn, fact, str(ident), 1, "draft", insert=True, notify=False))
+        result.append(save_fact(conn, fact, str(ident), 1, "draft", insert=True, notify=False,
+                                allow_duplicate_draft=True))
         conn.execute(import_segments.insert().values(
             batch_id=batch_id, position=position, record_id=str(ident), source=source,
         ))
     bump_profile(conn)
     requeue_matches(conn)
     return result
+
+
+IMPORT_SECTIONS = {
+    "experience": "experience", "work experience": "experience", "employment": "experience",
+    "professional experience": "experience", "education": "education", "projects": "project",
+    "skills": "skill", "technical skills": "skill", "certifications": "accomplishment",
+    "awards": "accomplishment",
+}
+
+
+def latex_segments(source):
+    lines = source.splitlines()
+    boundaries = {
+        marker: [number for number, line in enumerate(lines) if line.strip() == marker]
+        for marker in (r"\begin{document}", r"\end{document}")
+    }
+    starts, ends = boundaries[r"\begin{document}"], boundaries[r"\end{document}"]
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        raise HTTPException(422, "Use a LaTeX document with explicit document boundaries")
+    begin, end = starts[0] + 1, ends[0]
+    for index in range(begin, end):
+        original = lines[index]
+        line = re.split(r"(?<!\\)%", original, maxsplit=1)[0].strip()
+        if not line or re.fullmatch(r"\\(?:begin|end)\{(?:itemize|enumerate)\}", line):
+            continue
+        line = re.sub(r"\\(?:noindent|par|smallskip|item)(?![A-Za-z])", "", line).strip()
+        line = re.sub(r"\\(?:section\*?|textbf|emph)\{([^{}]*)\}", r"\1", line)
+        line = re.sub(r"^\{\\LARGE\\bfseries (.*)\}$", r"\1", line)
+        leftovers = re.sub(r"\\[%&#_{}$]", "", line)
+        if "\\" in leftovers or "{" in leftovers or "}" in leftovers:
+            raise HTTPException(422, f"Unsupported LaTeX syntax on line {index + 1}")
+        text = re.sub(r"\\([%&#_{}$])", r"\1", line)
+        if text:
+            yield {"page": None, "line": index + 1, "text": text, "latex_source": original}
+
+
+def import_resume_entries(segments, provenance):
+    kind = "experience"
+    heading = None
+    role = organization = None
+    entries = []
+    for segment in segments:
+        line = segment["text"].strip()
+        section = IMPORT_SECTIONS.get(line.rstrip(":").casefold())
+        if section:
+            kind, heading = section, segment
+            role = organization = None
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if (heading and kind in {"experience", "education", "project"} and len(parts) == 2
+                and all(0 < len(part) <= 200 for part in parts)):
+            role, organization = parts
+        title = role or f"Résumé line {len(entries) + 1}"
+        source = {**segment, "heading": heading} if heading else segment
+        entries.append((Fact(kind=kind, title=title, organization=organization,
+                             text=segment["text"], provenance=provenance), source))
+    return entries
+
+
+def import_suggestions(rows, known):
+    texts = {}
+    groups = {}
+    for old in known:
+        fact = old.data
+        normalized = " ".join(fact["text"].casefold().split())
+        texts.setdefault((old.kind, normalized), []).append(old)
+        if fact.get("organization"):
+            key = (old.kind, fact["title"].casefold(), fact["organization"].casefold())
+            groups.setdefault(key, []).append(old)
+    for row in rows:
+        record = row.data
+        normalized = " ".join(record["text"].casefold().split())
+        duplicates = [old for old in texts.get((row.kind, normalized), []) if old.id != row.id]
+        conflicts = []
+        if organization := record.get("organization"):
+            key = (row.kind, record["title"].casefold(), organization.casefold())
+            fields = ("started_on", "ended_on")
+            conflicts = [old for old in groups.get(key, []) if old.id != row.id and any(
+                record.get(field) and old.data.get(field) and record[field] != old.data[field]
+                for field in fields
+            )]
+        yield {"position": row.position, "source": row.source, "record": view(row),
+               "suggestions": [{"kind": kind, "id": old.id, "title": old.data["title"]}
+                               for kind, matches in (("duplicate", duplicates),
+                                                     ("date_conflict", conflicts))
+                               for old in matches[:3]]}
 
 
 def knowledge_router(owner):
@@ -347,8 +518,11 @@ def knowledge_router(owner):
             )
             return {
                 "id": batch.id, "format": batch.format, "source_hash": batch.source_hash,
-                "entries": [{"position": row.position, "source": row.source, "record": view(row)}
-                            for row in conn.execute(joined).mappings()],
+                "entries": list(import_suggestions(conn.execute(joined).mappings(), conn.execute(
+                    select(records.c.id, records.c.data, records.c.kind).where(
+                        records.c.profile_id == 1, records.c.state != "retired",
+                    ).order_by(records.c.id),
+                ).mappings())),
             }
 
     @router.post("/imports/batches/{batch_id}/review")
@@ -380,8 +554,20 @@ def knowledge_router(owner):
     @router.post("/imports/records", status_code=201)
     def import_records(payload: Import):
         with transaction(database(database_url())) as conn:
+            if payload.profile is not None:
+                if profile_row(conn).revision != payload.profile_revision:
+                    raise HTTPException(409, "Profile has changed. Reload before restoring.")
+                conn.execute(profiles.update().where(profiles.c.id == 1).values(
+                    data=payload.profile.model_dump(mode="json"),
+                ))
+                if not payload.records:
+                    bump_profile(conn)
+                    requeue_matches(conn)
+                    return []
             return save_import(
-                conn, "json", sha256(payload.model_dump_json().encode()).hexdigest(),
+                conn, "json", sha256(payload.model_dump_json(exclude={
+                    "profile", "profile_revision",
+                }).encode()).hexdigest(),
                 [(fact, fact.model_dump(mode="json")) for fact in payload.records],
                 source_ids=payload.source_ids,
             )
@@ -398,12 +584,11 @@ def knowledge_router(owner):
             raise HTTPException(422, "Split the résumé into smaller batches")
         if not segments:
             raise HTTPException(422, "No selectable résumé text was found")
+        entries = import_resume_entries(segments, provenance)
+        if not entries:
+            raise HTTPException(422, "No career records were found below the section headings")
         with transaction(database(database_url())) as conn:
-            return save_import(conn, format, source_hash, [
-                (Fact(kind="experience", title=f"Résumé line {index}", text=segment["text"],
-                      provenance=provenance), segment)
-                for index, segment in enumerate(segments, 1)
-            ])
+            return save_import(conn, format, source_hash, entries)
 
     @router.post("/imports/resume-text", status_code=201)
     def import_resume(payload: ResumeText):
@@ -411,6 +596,17 @@ def knowledge_router(owner):
             [payload.text], "text", sha256(payload.text.encode()).hexdigest(),
             "Owner-imported résumé text",
         )
+
+    @router.post("/imports/resume-latex", status_code=201)
+    def import_latex(payload: ResumeText):
+        segments = list(latex_segments(payload.text))
+        if len(segments) > 200 or any(len(item["text"]) > 16000 for item in segments):
+            raise HTTPException(422, "Import between 1 and 200 bounded LaTeX text records")
+        entries = import_resume_entries(segments, "Owner-imported LaTeX text")
+        if not entries:
+            raise HTTPException(422, "No career records were found in the LaTeX document")
+        with transaction(database(database_url())) as conn:
+            return save_import(conn, "latex", sha256(payload.text.encode()).hexdigest(), entries)
 
     @router.post("/imports/resume-pdf", status_code=201)
     def import_pdf(payload: ResumePDF):

@@ -6,6 +6,50 @@ checks the process, and `/ready` checks the database migration head. Check
 `docker compose --profile materials ps` and the discovery health and
 application activity views after a restart.
 
+## Worker recovery
+
+Use **Worker health and backlog** in the authenticated dashboard to check
+the last heartbeat, queue counts, and oldest recorded queue time. Inspect
+the held application for the failure reason, required fields, and current
+material snapshot. A controlled preparation lease is recoverable by another
+worker. For a held controlled package, **Prepare form again** queues a new
+attempt and clears the old deadline. Once the new snapshot is valid and the
+inbox notification is recorded, it receives a fresh 24-hour review window.
+
+Restart the affected worker with the same database and configuration. A
+missed reminder or overdue review may require fresh preparation. Treat an
+uncertain submission as pending reconciliation. Keep the original receipts
+available and use the application's activity timeline to check the recorded
+outcome before taking further action.
+
+When changing the matching model, stop analysis workers using the previous
+configuration and restart them together with the new configuration. A model
+change requeues current open jobs and holds any review that still references
+the old matching output. Historical files and receipts remain available.
+
+## Isolated browser acceptance check
+
+Run `docker compose --profile browser-check run --rm --build browser-check`
+to build the pinned browser dependencies and exercise controlled preparation.
+The check runs in a non-root, networkless container with a read-only root
+filesystem. A synthetic portal listens on the container's own loopback.
+The container is given no database settings, AI key, or host file mounts.
+
+The optional controlled profile connects the regular worker to a separate
+browser through a shared Unix socket. Use a fresh Compose project and port
+bindings, demo mode, and a synthetic owner token.
+
+```sh
+docker compose -p career-controlled --profile materials --profile controlled up --build --wait
+python -m scripts.smoke_controlled_compose
+```
+
+The native runner uses its existing local browser path. The Compose browser
+owns a synthetic loopback portal and accepts only preparation, submission,
+and receipt requests through the shared socket. Its synthetic receipt store
+survives browser-service restarts on that private volume. Keep this profile
+on a separate disposable demo database.
+
 ## Backup and restore
 
 Keep database dumps in an encrypted private directory. They include profile
@@ -36,3 +80,7 @@ python -m career_agent.worker --freeze-restored-queue
 Check the preserved application snapshots and receipts through the dashboard.
 The freeze command preserves history, holds pending review work, and marks
 in-flight sends uncertain. Review the restored state before adjusting policy.
+
+To roll back revision 0009 after a new intent has been recorded for an
+application with a cancelled predecessor, restore a private pre-upgrade
+backup. Revision 0008's uniqueness constraint cannot represent both intents.

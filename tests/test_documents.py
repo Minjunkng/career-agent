@@ -2,6 +2,7 @@ import os
 from datetime import UTC, datetime
 from threading import Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 from alembic import command
@@ -11,7 +12,15 @@ from sqlalchemy import select
 
 from career_agent.demo import FakeProvider
 from career_agent.discovery import Source, update_jobs
-from career_agent.documents import SpoolCompiler, Tectonic, escaped, generate_once, render_resume
+from career_agent.documents import (
+    SpoolCompiler,
+    Tectonic,
+    artifacts,
+    escaped,
+    generate_once,
+    relevant_claims,
+    render_resume,
+)
 from career_agent.knowledge import Fact, Profile, profile_row, profiles, save_fact
 from career_agent.main import create_app
 from career_agent.matching import assessments
@@ -26,6 +35,105 @@ def test_latex_escapes_tex_and_preserves_review_text():
     source, expected = render_resume(Profile(name="Synthetic Owner"), [{"text": statement}])
     assert r"\input{file}" not in source
     assert expected == ["Synthetic Owner", "Relevant experience", statement]
+
+
+def test_custom_style_uses_bounded_directives_and_preserves_claims():
+    style = r"\documentclass[12pt]{article}" + "\n" + r"\setlength{\parskip}{4pt}"
+    profile = Profile(name="Synthetic Owner", resume_style_source=style)
+    tex, expected = render_resume(profile, [{"text": "Created SQL reports."}])
+    assert style in tex and expected[-1] == "Created SQL reports."
+    with pytest.raises(ValueError, match="paragraph spacing"):
+        Profile(name="Synthetic Owner", resume_style_source=r"\input{any-file}")
+
+
+def test_template_placeholders_control_section_order_without_omitting_claims():
+    source = "\n".join([r"\documentclass[12pt]{article}", r"\begin{document}",
+                        "{{contact}}", "{{skill}}", "{{experience}}", r"\end{document}"])
+    profile = Profile(name="Synthetic Owner", resume_style_source=source)
+    _, lines = render_resume(profile, [
+        {"kind": "experience", "text": "Created a report."},
+        {"kind": "skill", "text": "Used SQL."},
+        {"kind": "education", "text": "Completed training."},
+    ])
+    assert lines == ["Synthetic Owner", "Skills", "Used SQL.", "Experience",
+                     "Created a report.", "Education", "Completed training."]
+
+
+def test_approved_bullet_variants_only_apply_to_their_role():
+    source = SimpleNamespace(id="fact", revision=1, kind="experience",
+                             data={"text": "Built inventory reports."})
+    bullet = SimpleNamespace(id="variant", revision=3, kind="bullet", data={
+        "text": "Built stock reporting queries.", "evidence_ids": ["fact"],
+        "tags": ["role: Software Developer"],
+    })
+    requirements = [{"evidence_ids": ["fact"], "priority": "mandatory"}]
+    software = relevant_claims([source, bullet], requirements, job_title="Software Engineer")
+    accounting = relevant_claims([source, bullet], requirements, job_title="Accountant")
+    assert software[0]["id"] == "variant"
+    assert accounting[0]["id"] == "fact"
+
+
+def test_owner_can_retry_held_material_without_replacing_ready_history(tmp_path, monkeypatch):
+    url = f"sqlite:///{(tmp_path / 'retry.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    command.upgrade(Config("alembic.ini"), "head")
+    engine = database(url)
+    with transaction(engine) as conn:
+        conn.execute(profiles.update().values(data=Profile(name="Synthetic Owner").model_dump()))
+        save_fact(conn, Fact(kind="skill", title="SQL", text="Built reports.",
+                             provenance="Synthetic"), "verified", 1, "verified", insert=True)
+        update_jobs(conn, Source(adapter="greenhouse", board="sample", employer="Sample"), {
+            "42": {"title": "Analyst", "description": "SQL"},
+        }, datetime.now(UTC))
+        ident = conn.execute(select(jobs.c.id)).scalar_one()
+        conn.execute(assessments.insert().values(
+            job_id=ident, job_version=1, profile_revision=profile_row(conn).revision,
+            config_key="synthetic", data={"score": 100, "eligibility": "met",
+                                          "requirements": [{"evidence_ids": ["verified"]}]},
+        ))
+
+    class Compiler:
+        variant = "fixture"
+        failed = True
+
+        def compile_resume(self, profile, claims):
+            if self.failed:
+                raise ValueError("Fixture compile failure")
+            return render_resume(profile, claims)[0], b"%PDF- fixture"
+
+    compiler = Compiler()
+    assert generate_once(engine, compiler, 80)
+    with engine.connect() as conn:
+        held = conn.execute(select(artifacts)).mappings().one()
+        assert held.status == "held"
+    token = "synthetic-retry-token-32-characters"
+    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", token)))
+    path = f"/api/jobs/{ident}/artifacts/{held.id}/retry"
+    auth = {"Authorization": f"Bearer {token}"}
+    assert client.post(path).status_code == 401
+    assert client.post(path, headers=auth).status_code == 200
+    assert client.post(path, headers=auth).status_code == 409
+
+    compiler.failed = False
+    assert generate_once(engine, compiler, 80)
+    assert not generate_once(engine, compiler, 80)
+    with engine.connect() as conn:
+        assert conn.execute(select(artifacts.c.status)).scalar_one() == "ready"
+    assert client.post(path, headers=auth).status_code == 409
+    style = r"\section*{Skills}"
+    response = client.put(f"/api/jobs/{ident}/resume-style", headers=auth, json={
+        "version": 1, "source": style,
+    })
+    assert response.json() == {"version": 2}
+    assert generate_once(engine, compiler, 80)
+    active = client.get(f"/api/jobs/{ident}/assessment", headers=auth).json()
+    assert active["resume_style"] == style and active["resume"]["id"] != held.id
+    assert client.get(path.removesuffix("/retry"), headers=auth).status_code == 200
+    feedback = f"/api/jobs/{ident}/assessment/feedback"
+    rating = {"job_version": 2, "rating": "missed_evidence"}
+    assert client.post(feedback, json=rating).status_code == 401
+    assert client.post(feedback, json={**rating, "job_version": 1}, headers=auth).status_code == 409
+    assert client.post(feedback, json=rating, headers=auth).json() == {"recorded": True}
 
 
 @pytest.mark.skipif(

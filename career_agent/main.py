@@ -1,30 +1,50 @@
 from base64 import b64decode
 from datetime import UTC, datetime
 from hmac import compare_digest
-from typing import Annotated
+from typing import Annotated, Literal
 
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from career_agent.demo import DEMO_EVIDENCE, DEMO_JOB, Assessment, AssessmentProvider, FakeProvider
-from career_agent.discovery import discovery_router
-from career_agent.documents import artifacts
+from career_agent.discovery import discovery_router, stamp
+from career_agent.documents import artifacts, retry_artifact, save_job_style
 from career_agent.knowledge import Profile, knowledge_router, profile_row, records
-from career_agent.matching import assessments
+from career_agent.matching import active_match_config, assessments
 from career_agent.materials import PreviewRequest, preview_package
+from career_agent.review import ReviewConflict, current_artifact
 from career_agent.review_api import review_router
 from career_agent.settings import Settings
-from career_agent.storage import database, database_url, jobs, outbox
+from career_agent.storage import database, database_url, events, jobs, outbox, transaction
+
+
+class JobStyle(BaseModel):
+    version: int = Field(ge=1)
+    source: str = Field(max_length=1000)
+
+
+class MatchFeedback(BaseModel):
+    job_version: int = Field(ge=1)
+    rating: Literal["useful", "missed_evidence", "incorrect_requirement", "filtered_out"]
 
 
 def create_app(provider: AssessmentProvider, settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_environment()
     api = FastAPI(title="Career Agent")
+
+    @api.middleware("http")
+    async def private_responses(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
 
     def require_owner(authorization: Annotated[str | None, Header()] = None):
         scheme, _, token = (authorization or "").partition(" ")
@@ -74,14 +94,16 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
             if not job.data["open"]:
                 return {"status": "closed", "assessment": None, "resume": None, "error": None}
             profile = profile_row(conn)
+            active = active_match_config(conn, job.source == "fixture")
             rows = conn.execute(select(assessments.c.data).where(
                 assessments.c.job_id == job_id, assessments.c.job_version == job.version,
                 assessments.c.profile_revision == profile.revision,
+                assessments.c.config_key == active if active else True,
             )).scalars().all()
             task = conn.execute(select(outbox).where(
                 outbox.c.id == f"{job_id}:{job.version}",
             )).mappings().first()
-            assessment = max(rows, key=lambda row: row["recorded_at"], default=None)
+            assessment = max(rows, key=lambda row: row.get("recorded_at", ""), default=None)
             status = task.status if task else "pending"
             if status == "assessed" and not assessment:
                 status = "stale"
@@ -92,13 +114,41 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
             ).where(
                 artifacts.c.job_id == job_id, artifacts.c.job_version == job.version,
                 artifacts.c.profile_revision == profile.revision,
+                artifacts.c.data["assessment_config"].as_string() == active if active else True,
             )).mappings().all()
             artifact = max(current_artifacts, key=lambda row: row.generated_at or "", default=None)
             return {
                 "status": status, "assessment": assessment,
+                "job_version": job.version, "resume_style": job.data.get("resume_style", ""),
+                "description": job.data.get("description", ""),
                 "error": task.data.get("error") if task else None,
                 "resume": dict(artifact) if artifact else None,
             }
+
+    @api.post("/api/jobs/{job_id}/assessment/feedback", dependencies=[Depends(require_owner)])
+    def record_feedback(job_id: str, body: MatchFeedback):
+        with transaction(database(database_url())) as conn:
+            job = conn.execute(select(jobs).where(jobs.c.id == job_id)).mappings().first()
+            if not job or job.version != body.job_version:
+                raise HTTPException(409, "Reload the current job before rating its assessment")
+            profile = profile_row(conn)
+            config = active_match_config(conn, job.source == "fixture")
+            conn.execute(events.insert().values(kind="matching.feedback", data={
+                "job_id": job_id, "job_version": job.version, "profile_revision": profile.revision,
+                "matching_config": config, "rating": body.rating, "at": stamp(datetime.now(UTC)),
+            }))
+        return {"recorded": True}
+
+    @api.put("/api/jobs/{job_id}/resume-style", dependencies=[Depends(require_owner)])
+    def change_job_style(job_id: str, request: JobStyle):
+        try:
+            version = save_job_style(database(database_url()), job_id, request.version,
+                                     request.source)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        if version is None:
+            raise HTTPException(409, "Reload the current open job before editing its résumé")
+        return {"version": version}
 
     @api.get("/api/jobs/{job_id}/artifacts/{artifact_id}", dependencies=[Depends(require_owner)])
     def download_resume(job_id: str, artifact_id: str, pdf: bool = True):
@@ -115,6 +165,13 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
 
+    @api.post("/api/jobs/{job_id}/artifacts/{artifact_id}/retry",
+              dependencies=[Depends(require_owner)])
+    def retry_resume(job_id: str, artifact_id: str):
+        if not retry_artifact(database(database_url()), job_id, artifact_id):
+            raise HTTPException(409, "Only a current held résumé can be retried")
+        return {"status": "queued"}
+
     @api.post(
         "/api/jobs/{job_id}/artifacts/{artifact_id}/materials",
         dependencies=[Depends(require_owner)],
@@ -124,15 +181,12 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
     ):
         with database(database_url()).connect() as conn:
             profile = profile_row(conn)
-            row = conn.execute(select(artifacts.c.data, jobs.c.data.label("posting"))
-                               .join(jobs, artifacts.c.job_id == jobs.c.id).where(
-                artifacts.c.id == artifact_id, artifacts.c.job_id == job_id,
-                artifacts.c.status == "ready", artifacts.c.profile_revision == profile.revision,
-                artifacts.c.job_version == jobs.c.version,
-                jobs.c.data["open"].as_boolean().is_(True),
-            )).mappings().first()
-            if not row:
-                raise HTTPException(409, "A current ready résumé is required")
+            try:
+                row = current_artifact(conn, artifact_id)
+                if row.job_id != job_id:
+                    raise ReviewConflict("A current ready résumé is required")
+            except ReviewConflict as error:
+                raise HTTPException(409, str(error)) from None
             verified = conn.execute(select(records).where(
                 records.c.profile_id == 1, records.c.state == "verified",
             )).mappings().all()
