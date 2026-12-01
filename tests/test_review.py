@@ -15,6 +15,7 @@ from threading import Event, Thread
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -37,13 +38,13 @@ from career_agent.ai_budget import (
 from career_agent.browser import ControlledATS, PreparedForm
 from career_agent.browser_broker import IsolatedATS
 from career_agent.controlled_demo import (
+    FIXTURE_ID,
     SCREENING_ANSWER,
     SCREENING_QUESTION,
     ControlledMatchProvider,
     seed_controlled_demo,
 )
-from career_agent.demo import FakeProvider
-from career_agent.discovery import Source, save_source, update_jobs
+from career_agent.discovery import Source, poll_once, record_postings, save_source, update_jobs
 from career_agent.documents import artifacts, generate_once, render_resume
 from career_agent.isolated_browser import create_broker
 from career_agent.knowledge import Fact, import_batches, import_segments, profile_row, save_fact
@@ -243,7 +244,7 @@ def test_owner_import_and_worker_share_provider_slot(store, monkeypatch, first):
             return text_format(evidence_indices=[0]), exchange("resume-evidence-extraction")
 
     monkeypatch.setattr("career_agent.matching.OpenAIProvider", lambda *_: Provider())
-    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)), headers=AUTH)
+    client = TestClient(create_app(Settings("live_dry_run", TOKEN)), headers=AUTH)
 
     def run_match():
         return analyze_once(engine, Provider(), 3, budget)
@@ -386,7 +387,7 @@ def notify(engine):
 
 def test_owner_erasure_clears_workspace_and_fences_active_writes(store):
     engine, pdf = store
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)))
+    client = TestClient(create_app(Settings("demo", TOKEN)))
     assert client.put("/api/profile", headers=AUTH, params={"revision": 0},
                       json={"name": "Synthetic Private Owner"}).status_code == 200
     assert client.post("/api/imports/resume-text", headers=AUTH, json={
@@ -441,7 +442,7 @@ def test_owner_erasure_clears_workspace_and_fences_active_writes(store):
 
 def test_matching_finishes_charging_without_recreating_erased_data(store):
     engine, _ = store
-    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)), headers=AUTH)
+    client = TestClient(create_app(Settings("live_dry_run", TOKEN)), headers=AUTH)
     with transaction(engine) as conn:
         save_fact(conn, Fact(
             kind="skill", title="Synthetic skill", text="Synthetic reports.", provenance="Fixture",
@@ -594,7 +595,7 @@ def test_due_review_reminder_takes_priority_over_notification_backlog(store):
 
 def test_owner_can_request_one_notification_test_per_hour(store):
     engine, _ = store
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)))
+    client = TestClient(create_app(Settings("demo", TOKEN)))
     path = "/api/operations/notification-test"
     assert client.post(path).status_code == 401
     assert client.post(path, headers=AUTH).status_code == 202
@@ -695,7 +696,7 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
     with transaction(engine) as conn:
         ident = stage(conn, "artifact", NOW)
     old = state(engine, ident)
-    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)), headers=AUTH)
+    client = TestClient(create_app(Settings("live_dry_run", TOKEN)), headers=AUTH)
     calls = []
 
     class Provider:
@@ -704,7 +705,7 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
         def structured(self, *, payload, text_format, **_):
             calls.append(payload)
             assert payload == {
-                "job_title": "Analyst", "cover_letter_requested": True,
+                "job_title": "Analyst",
                 "questions": [{
                     "index": 0, "text": "Describe a project using SQL", "max_length": 80,
                 }],
@@ -716,8 +717,9 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
                 with transaction(engine) as conn:
                     save_fact(conn, fact, "fact", 2, "retired")
             return text_format(
-                letter_claim_indices=[99 if result == "invented" else 0],
-                answers=[{"question_index": 0, "claim_indices": [0]}],
+                answers=[{
+                    "question_index": 0, "claim_indices": [99 if result == "invented" else 0],
+                }],
             ), {"input_tokens": 12, "output_tokens": 8}
 
     monkeypatch.setenv("CAREER_AGENT_AI_DRAFTS_ENABLED", "0" if result == "disabled" else "1")
@@ -738,7 +740,7 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
     monkeypatch.setattr("career_agent.matching.OpenAIProvider", connect)
     response = client.post(f"/api/applications/{ident}/materials", json={
         "version": old.data["version"], "artifact_id": "artifact",
-        "cover_letter": True, "use_ai": True, "questions": [
+        "use_ai": True, "questions": [
             {"question": "Describe a project using SQL", "max_length": 80},
             {"question": "Describe your experience with work visa sponsorship"},
         ],
@@ -758,7 +760,6 @@ def test_manual_ai_drafts_use_current_evidence_and_budget(store, monkeypatch, re
     assert current["snapshot_id"] != old.data["snapshot_id"] and current["status"] == "manual"
     package = current["snapshot"]["materials"]
     assert package["ai_draft"]["model"] == "synthetic-contract"
-    assert fact.text in package["cover_letter"]["text"]
     draft, held = package["answers"]
     assert draft["value"] == fact.text and draft["evidence_revisions"] == {"fact": 1}
     assert draft["status"] == "draft_for_review"
@@ -771,7 +772,7 @@ def test_manual_handoff_activity_and_outcome_api(store):
     assert not stage_manual_once(engine, NOW)
     assert deliver_one(engine, inbox_delivery, lambda: NOW)
     write_heartbeat(engine, "review", {"review": True}, datetime.now(UTC))
-    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)))
+    client = TestClient(create_app(Settings("live_dry_run", TOKEN)))
     assert client.get("/api/applications").status_code == 401
     health = client.get("/api/operations", headers=AUTH).json()
     assert health["workers"][0]["role"] == "review" and health["workers"][0]["recent"]
@@ -786,7 +787,7 @@ def test_manual_handoff_activity_and_outcome_api(store):
         {"id": "fact", "text": "Validated inventory with SQL."},
     ]
     revised = client.post(path + "/materials", headers=AUTH, json={
-        "version": row["version"], "artifact_id": "artifact", "cover_letter": True,
+        "version": row["version"], "artifact_id": "artifact",
         "questions": [{"question": "Unknown question"}],
     })
     assert revised.status_code == 200
@@ -979,8 +980,134 @@ def test_manual_handoff_deduplicates_tracking_aliases_but_keeps_distinct_jobs(st
     assert stage_manual_once(engine, NOW)
     assert stage_manual_once(engine, NOW)
     assert not stage_manual_once(engine, NOW)
-    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", TOKEN)))
+    client = TestClient(create_app(Settings("live_dry_run", TOKEN)))
     assert len(client.get("/api/applications", headers=AUTH).json()) == 2
+
+
+@pytest.mark.parametrize("record_before_claim", [True, False], ids=["claim", "preflight"])
+def test_recorded_alias_submission_blocks_another_send(store, record_before_claim):
+    engine, pdf = store
+    ident = prepare(engine, pdf, auto_submit=False)
+    row = state(engine, ident)
+    decide(engine, ident, row.data["version"], row.data["snapshot_id"], "approve", NOW)
+
+    def mark_other_application():
+        with transaction(engine) as conn:
+            frozen = snapshot(conn, row.data["snapshot_id"])
+            conn.execute(jobs.insert().values(
+                id="alias", source="job_notifier:canada", external_id="alias", version=1,
+                data={"title": "Aliased role", "open": True},
+            ))
+            conn.execute(applications.insert().values(
+                id="manual", job_id="alias", status="manual",
+                data={"snapshot_id": "manual-snapshot", "outcome": "submitted_manually"},
+            ))
+            conn.execute(snapshots.insert().values(
+                id="manual-snapshot", application_id="manual", data={
+                    "job_url": frozen["job_url"], "vacancy_key": frozen["vacancy_key"],
+                },
+            ))
+
+    if record_before_claim:
+        mark_other_application()
+        assert claim_one(engine, "demo", NOW) is None
+    else:
+        intent = claim_one(engine, "demo", NOW)
+        assert intent
+        mark_other_application()
+        sent = []
+        run_intent(engine, intent, lambda *_: sent.append(True), lambda: NOW,
+                   verify=lambda *_: True)
+        assert not sent
+    held = state(engine, ident)
+    assert held.status == "held" and "already has an application submission" in held.data["reason"]
+
+
+@pytest.mark.parametrize("employer_url", [
+    "https://job-boards.greenhouse.io/sample/jobs/123",
+    "https://employer.example/careers?gh_jid=123",
+])
+def test_notifier_and_employer_application_share_the_hosted_posting_identity(store, employer_url):
+    engine, _ = store
+    with transaction(engine) as conn:
+        first = conn.execute(select(jobs.c.data)).scalar_one()
+        notifier_url = "https://boards.greenhouse.io/sample/123?utm_source=notifier"
+        conn.execute(jobs.update().values(source="greenhouse:sample", data={
+            **first, "url": employer_url, "requisition_id": "REQ-123", "raw": {"id": 123},
+        }))
+        artifact_data = conn.execute(select(artifacts.c.data)).scalar_one()
+        conn.execute(jobs.insert().values(
+            id="notifier-alias", source="job_notifier:canada", external_id="row", version=1,
+            data={**first, "url": notifier_url, "employer": "Sample Inc."},
+        ))
+        conn.execute(artifacts.insert().values(
+            id="notifier-alias", job_id="notifier-alias", job_version=1, profile_revision=0,
+            config_key="fixture", status="ready", data=artifact_data,
+        ))
+    assert stage_manual_once(engine, NOW)
+    assert stage_manual_once(engine, NOW)
+    assert not stage_manual_once(engine, NOW)
+    with engine.connect() as conn:
+        assert len(conn.execute(select(applications.c.id)).all()) == 1
+
+
+def test_public_form_preview_stages_required_fields_without_sending_profile_data(store):
+    engine, pdf = store
+    client = TestClient(create_app(Settings("live_dry_run", TOKEN)))
+    profile = client.put("/api/profile", headers=AUTH, params={"revision": 0}, json=FORM)
+    assert profile.status_code == 200
+    with transaction(engine) as conn:
+        posting = conn.execute(select(jobs.c.data)).scalar_one()
+        conn.execute(jobs.update().values(source="job_notifier:canada", data={
+            **posting, "url": "https://job-boards.greenhouse.io/sample/jobs/42",
+        }))
+        evidence_id = str(uuid4())
+        save_fact(conn, Fact(kind="skill", title="SQL", text="Verified SQL experience",
+                            provenance="Synthetic fixture"),
+                  evidence_id, 1, "verified", insert=True)
+        save_fact(conn, Fact(kind="answer", title="Describe your experience with SQL",
+                            text="Validated inventory with SQL.", provenance="Synthetic fixture",
+                            evidence_ids=[evidence_id], reuse_scope="global"),
+                  str(uuid4()), 1, "verified", insert=True)
+        conn.execute(artifacts.update().values(profile_revision=profile_row(conn).revision))
+
+    def question(label, name, kind="input_text"):
+        return {"label": label, "required": True, "fields": [{"name": name, "type": kind}]}
+
+    def employer(request):
+        assert request.method == "GET" and not request.content
+        assert "authorization" not in request.headers
+        assert request.url == (
+            "https://boards-api.greenhouse.io/v1/boards/sample/jobs/42?questions=true"
+        )
+        return httpx.Response(200, json={
+            "id": 42, "questions": [
+                question("First name", "first_name"), question("Email", "email"),
+                question("Resume", "resume", "input_file"),
+                question("Describe your experience with SQL", "question_1", "textarea"),
+                question("Do you require visa sponsorship?", "question_2"),
+                question("Cover letter", "cover_letter", "input_file"),
+            ],
+            "data_compliance": [{"requires_processing_consent": True}],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(employer)) as http:
+        assert review_once(
+            engine, "live_dry_run", inbox_delivery, now=lambda: NOW, public_client=http,
+        )
+    [application_row] = client.get("/api/applications", headers=AUTH).json()
+    assert application_row["status"] == "manual" and application_row["deadline"] is None
+    detail = client.get(f"/api/applications/{application_row['id']}", headers=AUTH).json()
+    frozen = detail["snapshot"]
+    assert frozen["pdf_sha256"] == sha256(pdf).hexdigest()
+    assert frozen["form"]["fields"] == {
+        "first_name": "Synthetic", "email": FORM["email"],
+        "resume": "Attach the prepared résumé PDF",
+        "question_1": "Validated inventory with SQL.",
+    }
+    assert frozen["form"]["unresolved"] == ["question_2", "cover_letter", "employer_consent"]
+    assert frozen["form"]["upload_fingerprint"] == ""
+    assert claim_one(engine, "live_dry_run", NOW + timedelta(hours=24)) is None
 
 
 @pytest.mark.skipif(not os.getenv("CAREER_AGENT_BROWSER_TEST_CHANNEL"), reason="Needs Chromium")
@@ -1054,7 +1181,45 @@ def test_worker_prepares_discovered_fixture_and_receives_one_timed_receipt(
             adapter = ControlledATS(f"http://127.0.0.1:{server.server_port}")
             assert seed_controlled_demo(engine, adapter, NOW)
             assert not seed_controlled_demo(engine, adapter, NOW)
+            public_url = "https://job-boards.greenhouse.io/sample/jobs/42"
+            if isolated:
+                source = Source(adapter="job_notifier", board="canada", employer="JobNotifier",
+                                page_polling_permitted=True)
+            else:
+                source = Source(adapter="greenhouse", board="sample", employer="Example Labs")
+            with transaction(engine) as conn:
+                save_source(conn, source, NOW)
+
+            detail = {
+                "id": 42, "title": "Inventory Analyst", "absolute_url": public_url,
+                "content": "SQL required", "location": {"name": "Ottawa, Canada"},
+            }
+
+            def public_board(request):
+                assert request.method == "GET"
+                if request.url.host == "my-job-notifier.vercel.app":
+                    return httpx.Response(200, json={"jobs": [{
+                        "id": "synthetic-42", "company": "Example Labs", "country": "canada",
+                        "title": "Inventory Analyst", "location": "Ottawa, Canada",
+                        "url": public_url,
+                    }]})
+                assert request.url.host == "boards-api.greenhouse.io"
+                return httpx.Response(200, json=detail if isolated else {"jobs": [detail]})
+
+            with httpx.Client(transport=httpx.MockTransport(public_board)) as http:
+                assert poll_once(engine, http)
+            with transaction(engine) as conn:
+                from_source = conn.execute(select(jobs.c.data).where(
+                    jobs.c.source == source.identity,
+                )).scalar_one()
+                assert from_source["description"] == "SQL required"
+                # Only the fixture points to a writable portal. Preserve the source observation.
+                record_postings(conn, "fixture", {FIXTURE_ID: {
+                    **from_source, "origin_page": public_url, "url": adapter.origin + "/contact",
+                    "employer_url": None, "fixture_profile_revision": profile_row(conn).revision,
+                }}, NOW)
             update_policy(engine, 0, auto_submit=True, paused=False, mode="demo")
+            assert analyze_once(engine, ControlledMatchProvider(), 100, fixture_only=True)
             assert analyze_once(engine, ControlledMatchProvider(), 100, fixture_only=True)
             assert generate_once(engine, FixtureCompiler(), 80, fixture_only=True)
             engine.dispose()
@@ -1110,7 +1275,7 @@ def test_worker_prepares_discovered_fixture_and_receives_one_timed_receipt(
                 api_clock = mapped_at
                 monkeypatch.setattr("career_agent.review_api.now_utc", lambda: api_clock)
                 owner = TestClient(
-                    create_app(FakeProvider(), Settings("demo", TOKEN)), headers=AUTH,
+                    create_app(Settings("demo", TOKEN)), headers=AUTH,
                 )
                 path = f"/api/applications/{ident}"
                 package = owner.get(path).json()

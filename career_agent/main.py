@@ -12,12 +12,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from career_agent.demo import DEMO_EVIDENCE, DEMO_JOB, Assessment, AssessmentProvider, FakeProvider
 from career_agent.discovery import discovery_router, stamp
 from career_agent.documents import artifacts, retry_artifact, save_job_style
 from career_agent.drafting import DraftBudgetExhausted, DraftUnavailable
 from career_agent.import_ai import imports_enabled, select_import_evidence
-from career_agent.knowledge import Profile, knowledge_router, profile_row, records
+from career_agent.knowledge import knowledge_router, profile_row, records
 from career_agent.matching import active_match_config, assessments
 from career_agent.materials import PreviewRequest, preview_package
 from career_agent.privacy import privacy_router
@@ -37,7 +36,7 @@ class MatchFeedback(BaseModel):
     rating: Literal["useful", "missed_evidence", "incorrect_requirement", "filtered_out"]
 
 
-def create_app(provider: AssessmentProvider, settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_environment()
     api = FastAPI(title="Career Agent")
 
@@ -78,12 +77,6 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
         if actual != expected:
             return JSONResponse({"status": "migration_required"}, status_code=503)
         return {"status": "ready"}
-
-    @api.get("/demo/assessment")
-    def assessment() -> Assessment:
-        if settings.mode != "demo":
-            raise HTTPException(404, "Demo is unavailable in this mode")
-        return provider.assess(DEMO_JOB, DEMO_EVIDENCE)
 
     def extract_import(engine, entries):
         try:
@@ -195,7 +188,6 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
         job_id: str, artifact_id: str, request: PreviewRequest, response: Response,
     ):
         with database(database_url()).connect() as conn:
-            profile = profile_row(conn)
             try:
                 row = current_artifact(conn, artifact_id)
                 if row.job_id != job_id:
@@ -207,7 +199,7 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
             )).mappings().all()
         response.headers["Cache-Control"] = "no-store"
         return preview_package(
-            request, row.data, Profile.model_validate(profile.data), row.posting,
+            request, row.data, row.posting,
             [fact for fact in verified if fact.kind == "answer"],
             {fact.id: fact.revision for fact in verified if fact.kind not in {"bullet", "answer"}},
             datetime.now(UTC).date(),
@@ -216,4 +208,4 @@ def create_app(provider: AssessmentProvider, settings: Settings | None = None) -
     return api
 
 
-app = create_app(FakeProvider())
+app = create_app()

@@ -2,13 +2,15 @@
 
 | Public source | Discovery | Form preparation | Submission |
 | --- | --- | --- | --- |
-| Greenhouse | Public Job Board API | Pending | Pending |
+| Greenhouse | Public Job Board API | Local preview from public question schema | Manual handoff |
 | Lever global | Public Postings API | Pending | Pending |
 | Lever EU | Public Postings API, fixture-tested | Pending | Pending |
 | Ashby | Public Posting API, listed jobs only | Pending | Pending |
 | SmartRecruiters | Public Posting API, up to 100 active postings per board | Manual handoff | Pending |
 | Saved employer page | Owner-supplied JobPosting JSON-LD and board-link suggestions | Manual handoff | Manual handoff |
-| Approved employer page | Scheduled HTTPS JobPosting reads with robots and DNS checks | Manual handoff | Manual handoff |
+| Approved employer careers site | Scheduled HTTPS JobPosting reads with optional bounded same-section link scanning | Manual handoff | Manual handoff |
+| Approved public BambooHR careers page | Scheduled JavaScript rendering with up to five posting details per scan | Manual handoff | Manual handoff |
+| JobNotifier Canada | Public feed, Canada and Canada–US tags, bounded public employer detail checks | Local Greenhouse preview where supported | Manual handoff |
 
 Discovery reads the configured public provider host. It does not contact
 application endpoints. Board identifiers are validated and hosted URLs are
@@ -32,9 +34,26 @@ The format is [Schema.org JobPosting](https://schema.org/JobPosting).
 Recurring page sources require owner confirmation of employer permission.
 The adapter connects directly to a checked public address, validates TLS
 against the configured hostname, and rejects redirects and non-public or
-mixed DNS answers. It reads one page and its robots policy only, with bounded
-response sizes. It honors any matching disallow and holds rules it cannot
-interpret conservatively. Absence from the page does not prove closure.
+mixed DNS answers. The worker checks robots rules and bounds response sizes.
+The optional linked scan reads the entry page and up to five of its direct
+links under the same HTTPS host and path prefix. It rotates the link list
+across polls, preserves initial-inventory status during the first pass and
+backs off when throttled. The scanner reads structured JobPosting data from
+the returned HTML. The optional BambooHR browser reads visible posting details
+through a separate networkless Docker service. The relay reads public HTTPS
+resources through checked public IP addresses and allows only the selected
+tenant's careers paths and the provider's static assets. Rendering rotates
+through five detail pages per poll. Absence from a career page does not prove
+closure.
+
+JobNotifier imports the complete response for listings tagged `canada` or
+`both`. The current feed returns a single page. The adapter also validates
+same-endpoint pagination when the feed supplies a next link. The scheduled
+worker persists its place across up to 24 recognized employer detail checks
+per poll and can reuse current details from an approved employer source.
+Listings retain their upstream IDs and source location. Missing employer
+details and conflicting Canada eligibility hold preparation. Removal from
+JobNotifier leaves employer status unconfirmed.
 Recognized public ATS links become persistent suggestions, including on
 pages without embedded postings. When the owner enables automatic
 enrollment for a page, it can automatically enroll up to 30 recognized

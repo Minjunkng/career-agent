@@ -16,7 +16,7 @@ from career_agent.drafting import (
     select_drafts,
 )
 from career_agent.import_ai import imports_enabled
-from career_agent.knowledge import Profile, profile_row, records
+from career_agent.knowledge import records
 from career_agent.matching import configured_budget
 from career_agent.materials import PreviewRequest, Question, normalized_question, preview_package
 from career_agent.preparation import mapping_fields, requeue_controlled
@@ -188,7 +188,6 @@ def review_router(owner, mode):
         try:
             with transaction(engine) as conn:
                 artifact = manual_artifact(conn, ident, body)
-                profile = Profile.model_validate(profile_row(conn).data)
                 verified = conn.execute(select(records).where(
                     records.c.profile_id == 1, records.c.state == "verified",
                 )).mappings().all()
@@ -196,7 +195,7 @@ def review_router(owner, mode):
                 evidence = {fact.id: fact.revision for fact in verified
                             if fact.kind not in {"bullet", "answer"}}
                 package = preview_package(
-                    body, artifact.data, profile, artifact.posting,
+                    body, artifact.data, artifact.posting,
                     [fact for fact in verified if fact.kind == "answer"],
                     evidence, day,
                 )
@@ -206,7 +205,7 @@ def review_router(owner, mode):
                     return {"id": ident, "status": "manual"}
             provider, budget = configured_drafting(mode)
             select_drafts(
-                engine, provider, budget, package, body.questions, profile, artifact.posting,
+                engine, provider, budget, package, body.questions, artifact.posting,
                 evidence,
             )
             with transaction(engine) as conn:
@@ -243,7 +242,12 @@ def review_router(owner, mode):
                 raise HTTPException(409, "The application changed")
             if row.status not in {"manual", "submitted"}:
                 raise HTTPException(409, "Outcome updates require manual handoff or confirmation")
-            return transition(conn, row, row.status, now_utc(), outcome=body.outcome)
+            now = now_utc()
+            marked_at = row.data.get("submitted_manually_at")
+            if row.status == "manual" and not marked_at:
+                marked_at = now.isoformat()
+            return transition(conn, row, row.status, now, outcome=body.outcome,
+                              submitted_manually_at=marked_at)
 
     @router.get("/review-policy")
     def read_policy():

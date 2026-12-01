@@ -131,10 +131,27 @@ def check_browser(env):
             review.get_by_role("button", name="Apply selected decisions").click()
             expect(review.get_by_text("retired", exact=False)).to_be_visible()
             expect(review.get_by_text("Corrected synthetic project evidence.")).to_be_visible()
+            careers = page.locator("#career-sites")
+            browser_option = careers.get_by_label("Render a public BambooHR page", exact=False)
+            expect(browser_option).to_be_visible()
+            careers.get_by_label("Employer", exact=True).fill("Synthetic Employer")
+            careers.get_by_label("Careers section URL").fill("https://employer.example/careers")
+            careers.get_by_label("The employer permits the recurring reads selected above").check()
+            careers.get_by_role("button", name="Start monitoring").click()
+            expect(page.get_by_text("Source registered.", exact=False)).to_be_visible()
+            page.get_by_label("JobNotifier permits recurring reads").check()
+            page.get_by_role("button", name="Add JobNotifier").click()
+            expect(page.get_by_role("link", name="https://my-job-notifier.vercel.app/")).to_be_visible()
 
         with process(api, env):
             ready(health)
             sign_in()
+            expect(
+                page.get_by_role("link", name="https://employer.example/careers"),
+            ).to_be_visible()
+            expect(
+                page.get_by_role("link", name="https://my-job-notifier.vercel.app/"),
+            ).to_be_visible()
             expect(page.get_by_label("Name", exact=True)).to_have_value("Synthetic Owner")
             career_records = page.get_by_role("region", name="Career records")
             entry = career_records.get_by_role("listitem").filter(has_text="Inventory reporting")
@@ -168,7 +185,7 @@ def check_browser(env):
             expect(page.get_by_label("Name", exact=True)).to_have_value("")
             expect(page.get_by_text("Your career bank is empty.")).to_be_visible()
         browser.close()
-    print("Owner persistence, import and application review, and workspace erasure passed.")
+    print("Owner persistence, site registration, import, review and workspace erasure passed.")
 
 
 def sample_pdf():

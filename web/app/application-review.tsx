@@ -79,7 +79,6 @@ export default function ApplicationReview({ request, token, timezone, verifiedAn
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [questions, setQuestions] = useState("");
-  const [letter, setLetter] = useState(false);
   const [letterText, setLetterText] = useState("");
   const [answerEdits, setAnswerEdits] = useState<Record<string, string>>({});
   const questionList = [...new Set(questions.split("\n").map((line) => line.trim()).filter(Boolean))];
@@ -123,7 +122,6 @@ export default function ApplicationReview({ request, token, timezone, verifiedAn
     const item = await request("applications/" + ident) as Detail;
     const answers = item.snapshot.materials.answers ?? [];
     setQuestions(answers.map((answer) => answer.question).join("\n"));
-    setLetter(!!item.snapshot.materials.cover_letter);
     setLetterText(item.snapshot.materials.cover_letter?.status === "owner_edit"
       ? item.snapshot.materials.cover_letter.text : "");
     setAnswerEdits(Object.fromEntries(answers.filter((answer) => answer.status === "owner_edit")
@@ -169,6 +167,8 @@ export default function ApplicationReview({ request, token, timezone, verifiedAn
     <section id="ai-setup" className="mt-3" aria-labelledby="ai-setup-heading">
       <h3 id="ai-setup-heading" className="font-semibold">AI connection and budget</h3>
       {operations ? <>
+        {operations.workers.some((worker) => worker.recent && worker.capabilities.local_matching) &&
+          <p>Local evidence matching is active.</p>}
         {operations.ai_budget.limits?.daily_matching_calls !== undefined ? <p>
           Analysis worker configured · {operations.matching.calls_today} of {
             operations.ai_budget.limits.daily_matching_calls} matching requests today · {
@@ -279,13 +279,17 @@ export default function ApplicationReview({ request, token, timezone, verifiedAn
           Export private interview reference
         </button>}
       {detail.snapshot.adapter === "manual" && <p>Continue this application on the employer site.</p>}
+      {detail.snapshot.adapter === "manual" && detail.snapshot.form &&
+        <p>Local form preview from the employer’s public questions.</p>}
       {detail.snapshot.job_url && /^https:\/\//i.test(detail.snapshot.job_url) &&
         <a className="block underline" href={detail.snapshot.job_url} target="_blank" rel="noreferrer">
           Open the job posting
         </a>}
       {detail.snapshot.form && <dl className="grid gap-1 sm:grid-cols-2">
         {Object.entries(detail.snapshot.form.fields).map(([key, value]) =>
-          <div key={key}><dt className="font-semibold">{key}</dt><dd className="break-words">{value}</dd></div>)}
+          <div key={key}><dt className="font-semibold">
+            {detail.snapshot.form?.schema?.find((field) => field.name === key)?.label || key}
+          </dt><dd className="break-words">{value}</dd></div>)}
       </dl>}
       {!!detail.snapshot.form?.unresolved?.length &&
         <p>Required fields need review · {detail.snapshot.form.unresolved.map((name) =>
@@ -358,7 +362,8 @@ export default function ApplicationReview({ request, token, timezone, verifiedAn
             <small className="block break-all" key={id}>Evidence {id} · revision {revision}</small>)}
         </li>)}</ul>
       </details>}
-      {detail.snapshot.adapter === "manual" && ["manual", "held"].includes(detail.status) &&
+      {detail.snapshot.adapter === "manual" && !detail.outcome &&
+        ["manual", "held"].includes(detail.status) &&
         <form className="my-3 space-y-2" onSubmit={(event) => {
           event.preventDefault();
           const useAi = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "ai";
@@ -370,9 +375,9 @@ export default function ApplicationReview({ request, token, timezone, verifiedAn
               throw new Error("Wait for the current résumé to finish generating.");
             }
             await request("applications/" + detail.id + "/materials", "POST", {
-              artifact_id: assessment.resume.id, version: detail.version, cover_letter: letter,
+              artifact_id: assessment.resume.id, version: detail.version,
               use_ai: useAi,
-              cover_letter_text: letter ? letterText : null,
+              cover_letter_text: letterText || null,
               questions: questionList.map((question) => ({ question })),
               edited_answers: questionList.filter((question) => answerEdits[question]?.trim())
                 .map((question) => ({ question, value: answerEdits[question] })),
@@ -380,12 +385,10 @@ export default function ApplicationReview({ request, token, timezone, verifiedAn
             await Promise.all([open(detail.id), refresh()]);
           });
         }}>
-          <label className="block"><input type="checkbox" checked={letter}
-            onChange={(event) => setLetter(event.target.checked)} /> Include cover letter</label>
-          {letter && <label className="block">Cover letter (leave blank to generate a draft)
+          <label className="block">Your cover letter, if the employer requires one
             <textarea className="block w-full rounded border p-2" rows={6} maxLength={12000}
               value={letterText} onChange={(event) => setLetterText(event.target.value)} />
-          </label>}
+          </label>
           <label className="block">Screening questions, one per line
             <textarea className="block w-full rounded border p-2" rows={3} maxLength={15000}
               value={questions} onChange={(event) => setQuestions(event.target.value)} />

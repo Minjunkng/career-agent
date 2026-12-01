@@ -1,13 +1,12 @@
 # Demo runtime
 
-The native demo runs two processes: FastAPI serves the deterministic assessment,
-and Next.js fetches it server-side and renders the dashboard. The provider
-contract takes typed jobs and evidence. The API has no submission route.
+The controlled runtime uses the same authenticated dashboard and workflow
+as the live dry run. Its synthetic career bank, form portal and receipt
+storage are isolated from the owner's working database.
 
 Alembic can run against a disposable SQLite database during native development
-and against PostgreSQL in Compose. The baseline tracks the schema revision.
-Business tables will begin in M1, with PostgreSQL as the durable store.
+and against PostgreSQL in Compose. The synthetic portal exercises approved
+answers, exact PDF uploads, review deadlines and submission recovery.
 
-The demo stays local and unauthenticated because it exposes only synthetic
-fixtures. Add authentication before introducing personal records. Introduce
-workers and durable scheduling with workflow persistence in M1.
+The original standalone assessment endpoint and dashboard sample were
+retired when the working application flow became the product focus.

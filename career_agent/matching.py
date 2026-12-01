@@ -23,6 +23,7 @@ from career_agent.ai_budget import Budget as Budget
 from career_agent.discovery import stamp
 from career_agent.knowledge import Profile, profile_row, records
 from career_agent.storage import jobs, metadata, outbox, transaction
+from career_agent.vacancies import posting_detail_hold
 
 assessments = Table(
     "match_assessments", metadata,
@@ -57,14 +58,13 @@ class Findings(BaseModel):
 
     requirements: list[Requirement] = Field(max_length=40)
     resume_evidence_order: list[str] = Field(default_factory=list, max_length=12)
-    letter_evidence_order: list[str] = Field(default_factory=list, max_length=5)
     resume_focus: list[str] = Field(default_factory=list, max_length=12)
 
 
 class MatchProvider(Protocol):
     model: str
 
-    def assess(self, description: str, evidence: list[dict]) -> tuple[Findings, dict]: ...
+    def assess(self, description: str, evidence: list[dict]) -> tuple[Findings, dict | None]: ...
 
 
 class OpenAIProvider:
@@ -86,8 +86,7 @@ class OpenAIProvider:
                 "Rank cited positive evidence IDs for the résumé, strongest first. "
                 "Select a focused résumé subset of cited evidence IDs with at least one "
                 "ID per supported mandatory requirement. Leave it empty if unsure. "
-                "Choose a separate short list of cited evidence IDs for a cover letter. "
-                "Return only IDs in both rankings; do not generate claims."
+                "Return only IDs in the rankings and keep all claims tied to evidence."
             ),
             payload={"job_description": description, "verified_facts": evidence},
             text_format=Findings,
@@ -144,7 +143,7 @@ DIRECTIVE = re.compile(
 )
 
 
-def evaluate(findings, description, evidence, *, require_excerpts=False):
+def evaluate(findings, description, evidence, *, require_excerpts=False, require_mandatory=False):
     allowed = {item["id"]: item.get("text", "") for item in evidence}
     scores = {"direct": 1, "transferable": 0.75, "partial": 0.4, "missing": 0, "unknown": 0}
     seen = set()
@@ -180,14 +179,12 @@ def evaluate(findings, description, evidence, *, require_excerpts=False):
             points += scores[requirement.level] * factor
             weight += factor
     eligibility = "unmet" if "missing" in mandatory else (
-        "unknown" if not seen or any(level != "direct" for level in mandatory) else "met"
+        "unknown" if (not seen or require_mandatory and not mandatory
+                      or any(level != "direct" for level in mandatory)) else "met"
     )
     order = findings.resume_evidence_order
     if len(set(order)) != len(order) or not set(order) <= cited:
         raise ValueError("Unsupported résumé evidence ranking")
-    letter = findings.letter_evidence_order
-    if len(set(letter)) != len(letter) or not set(letter) <= cited:
-        raise ValueError("Unsupported cover letter evidence ranking")
     focus = set(findings.resume_focus)
     if len(focus) != len(findings.resume_focus) or not focus <= cited or (focus and any(
         item.priority == "mandatory" and item.evidence_ids
@@ -200,7 +197,6 @@ def evaluate(findings, description, evidence, *, require_excerpts=False):
         "score": round(100 * points / weight) if weight else None,
         "eligibility": eligibility,
         "resume_evidence_order": order,
-        "letter_evidence_order": letter,
         "resume_focus": findings.resume_focus,
     }
 
@@ -326,7 +322,9 @@ def synthetic_provider_smoke(provider, budget, engine):
 
 def region_matches(profile, posting):
     location = (posting.get("location") or "").casefold()
-    return any(region.casefold() in location for region in profile.regions)
+    return any(region.casefold() in location
+               or (region.casefold() == "canada" and posting.get("country") in {"canada", "both"})
+               for region in profile.regions)
 
 
 def preference_exclusion(profile, posting):
@@ -344,7 +342,7 @@ def matches_preferences(profile, posting):
 
 
 def match_config_key(provider):
-    return sha256(f"match-v8:{provider.model}".encode()).hexdigest()
+    return sha256(f"match-v9:{provider.model}".encode()).hexdigest()
 
 
 def match_config_id(fixture_only):
@@ -377,9 +375,12 @@ def activate_match_config(engine, provider, fixture_only):
             conn.execute(outbox.update().where(outbox.c.id == ident).values(data={"key": key}))
 
 
-def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budget | None = None,
-                 *, fixture_only=False, concurrency_limit=1):
+def analyze_once(engine, provider: MatchProvider, daily_limit: int | None,
+                 budget: Budget | None = None,
+                 *, fixture_only=False, concurrency_limit=1, fallback=None):
     key = match_config_key(provider)
+    selected = provider
+    fallback_reason = None
     with transaction(engine) as conn:
         now = datetime.now(UTC)
         if active_match_config(conn, fixture_only) not in (None, key):
@@ -409,6 +410,17 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
             conn.execute(outbox.update().where(outbox.c.id == item.id).values(status="obsolete"))
             return True
         preferences = Profile.model_validate(profile.data)
+        if hold := posting_detail_hold(job.data):
+            error = {
+                "location_conflict": "Canadian eligibility conflicts with the listing",
+                "source_delisted_unconfirmed": "Listing no longer appears on its source",
+                "unverified_posting_details": "Employer posting details are unverified",
+            }[hold]
+            conn.execute(outbox.update().where(outbox.c.id == item.id).values(
+                status="filtered",
+                data={**data, "error": error},
+            ))
+            return True
         if reason := preference_exclusion(preferences, job.data):
             conn.execute(outbox.update().where(outbox.c.id == item.id).values(
                 status="filtered", data={**data, "error": reason},
@@ -450,16 +462,21 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
             return False
         day = now.date().isoformat()
         usage_id = "match-quota:" + day
-        usage = conn.execute(select(outbox.c.data).where(
-            outbox.c.id == usage_id,
-        )).scalar_one_or_none()
-        count = usage["calls"] if usage else 0
-        if count >= daily_limit:
-            return False
-        description = job.data["description"][:12000]
-        evidence = select_evidence(rows, description)
+        if daily_limit is not None:
+            usage = conn.execute(select(outbox.c.data).where(
+                outbox.c.id == usage_id,
+            )).scalar_one_or_none()
+            count = usage["calls"] if usage else 0
+            if count >= daily_limit:
+                if fallback is None:
+                    return False
+                selected, fallback_reason = fallback, "Configured matching request limit reached"
+        description = job.data["description"]
+        if daily_limit is not None:
+            description = description[:12000]
+        evidence = select_evidence(rows, description[:20000])
         reservation = None
-        if budget:
+        if budget and selected is provider:
             # Use serialized bytes plus schema/instructions headroom for a conservative estimate.
             size = len(json.dumps({"description": description, "evidence": evidence}).encode())
             try:
@@ -467,23 +484,29 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
                     conn, budget, "matching", now, budget.estimate(size + 4096, 3500),
                 )
             except ProviderBusy:
-                return False
+                if fallback is None:
+                    return False
+                selected, fallback_reason = fallback, "Paid inference is busy"
             if reservation is None:
-                conn.execute(outbox.update().where(outbox.c.id == item.id).values(
-                    status="retry", data={
-                        **data, "error": "AI spend or request limit reached",
-                        "available": stamp(now + timedelta(hours=1)),
-                    },
-                ))
-                return False
-        if usage:
-            conn.execute(outbox.update().where(outbox.c.id == usage_id).values(data={
-                "calls": count + 1,
-            }))
-        else:
-            conn.execute(outbox.insert().values(id=usage_id, status="quota", data={
-                "calls": 1,
-            }))
+                if fallback is None:
+                    conn.execute(outbox.update().where(outbox.c.id == item.id).values(
+                        status="retry", data={
+                            **data, "error": "AI spend or request limit reached",
+                            "available": stamp(now + timedelta(hours=1)),
+                        },
+                    ))
+                    return False
+                selected = fallback
+                fallback_reason = fallback_reason or "AI spend or request limit reached"
+        if daily_limit is not None and selected is provider:
+            if usage:
+                conn.execute(outbox.update().where(outbox.c.id == usage_id).values(data={
+                    "calls": count + 1,
+                }))
+            else:
+                conn.execute(outbox.insert().values(id=usage_id, status="quota", data={
+                    "calls": 1,
+                }))
         data.update(
             attempt=attempt, tries=data.get("tries", 0) + 1,
             available=stamp(now + REQUEST_LEASE),
@@ -494,13 +517,31 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
 
     error = None
     usage = None
-    try:
-        findings, usage = provider.assess(description, evidence)
-        result = evaluate(findings, description, evidence,
-                          require_excerpts=getattr(provider, "requires_evidence_excerpts", False))
+
+    def assess_with(engine_provider):
+        nonlocal usage
+        findings, reported_usage = engine_provider.assess(description, evidence)
+        if engine_provider is provider:
+            usage = reported_usage
+        result = evaluate(
+            findings, description, evidence,
+            require_excerpts=getattr(engine_provider, "requires_evidence_excerpts", False),
+            require_mandatory=getattr(engine_provider, "requires_mandatory_criteria", False),
+        )
         result["preference_fit"] = preference_fit(preferences, job.data)
+        return result
+
+    try:
+        result = assess_with(selected)
     except (OpenAIError, ValidationError, ValueError):
         error = "AI request failed or did not pass evidence validation"
+    if error and selected is provider and fallback is not None:
+        selected, fallback_reason = fallback, error
+        try:
+            result = assess_with(selected)
+            error = None
+        except (ValidationError, ValueError):
+            pass
 
     with transaction(engine) as conn:
         if reservation is not None:
@@ -530,7 +571,8 @@ def analyze_once(engine, provider: MatchProvider, daily_limit: int, budget: Budg
             conn.execute(assessments.insert().values(
                 job_id=job.id, job_version=job.version, profile_revision=profile.revision,
                 config_key=key, data={
-                    **result, "usage": usage, "model": provider.model,
+                    **result, "usage": usage, "model": selected.model,
+                    "fallback_reason": fallback_reason,
                     "scoring_version": "match-v1", "recorded_at": stamp(datetime.now(UTC)),
                 },
             ))

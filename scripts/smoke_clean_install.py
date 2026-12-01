@@ -127,7 +127,7 @@ def main():
             context = browser.new_context(base_url=args.dashboard, accept_downloads=True)
             page = context.new_page()
             page.goto("/")
-            expect(page.get_by_text("Demo mode", exact=True)).to_be_visible()
+            expect(page.get_by_text("Controlled mode", exact=True)).to_be_visible()
             assert page.request.get("/api/owner/profile").status == 401
             page.get_by_label("Owner access token").fill(token)
             page.get_by_role("button", name="Sign in").click()

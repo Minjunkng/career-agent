@@ -12,6 +12,7 @@ from career_agent.discovery import stamp
 from career_agent.documents import artifacts
 from career_agent.knowledge import profile_row
 from career_agent.matching import active_match_config
+from career_agent.public_forms import greenhouse_plan, inspect_greenhouse
 from career_agent.storage import (
     applications,
     events,
@@ -23,7 +24,13 @@ from career_agent.storage import (
     transaction,
     workspace,
 )
-from career_agent.vacancies import digest, requisition_key, vacancy_key
+from career_agent.vacancies import (
+    ats_posting_key,
+    digest,
+    posting_detail_hold,
+    requisition_key,
+    vacancy_key,
+)
 
 attempts = Table(
     "submission_attempts", metadata,
@@ -123,7 +130,8 @@ def current_artifact(conn, artifact_id):
         .join(jobs, artifacts.c.job_id == jobs.c.id)
         .where(artifacts.c.id == artifact_id, artifacts.c.status == "ready"),
     ).mappings().first()
-    if (not row or not row.posting["open"] or row.current_job_version != row.job_version
+    if (not row or not row.posting["open"] or posting_detail_hold(row.posting)
+            or row.current_job_version != row.job_version
             or row.profile_revision != profile_row(conn).revision):
         raise ReviewConflict("A current ready résumé is required")
     active = active_match_config(conn, row.source == "fixture")
@@ -133,7 +141,7 @@ def current_artifact(conn, artifact_id):
 
 
 def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_dry_run",
-          hold_reason=None):
+          hold_reason=None, manual_form=None):
     """Freeze bytes by reference to the immutable artifact and store exact form values."""
     row = current_artifact(conn, artifact_id)
     controlled = prepared is not None or hold_reason is not None
@@ -147,19 +155,39 @@ def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_d
     existing = conn.execute(select(applications).where(
         applications.c.job_id == row.job_id,
     )).mappings().first()
-    canonical = vacancy_key(row.posting, row.job_id)
+    canonical = vacancy_key(row.posting, row.job_id, row.source)
     requisition = requisition_key(row.posting)
+    ats_posting = ats_posting_key(row.posting, row.source)
     same_url = snapshots.c.data["vacancy_key"].as_string() == canonical
     other_requisition = snapshots.c.data["requisition_key"].as_string()
     query = select(applications.c.id).join(
         snapshots, snapshots.c.id == applications.c.data["snapshot_id"].as_string(),
     ).where(applications.c.job_id != row.job_id)
-    if requisition:
+    if ats_posting:
+        query = query.where(or_(same_url, other_requisition == requisition)
+                            if requisition else same_url)
+    elif requisition:
         query = query.where(or_(other_requisition == requisition,
                                 same_url & other_requisition.is_(None)))
     else:
         query = query.where(same_url)
     duplicate = conn.execute(query.limit(1)).first()
+    if not duplicate and ats_posting:
+        prior_postings = conn.execute(select(
+            snapshots.c.data["job_url"].as_string().label("url"), jobs.c.source,
+            job_versions.c.data.label("original"),
+        ).select_from(snapshots).join(
+            applications, snapshots.c.id == applications.c.data["snapshot_id"].as_string(),
+        ).join(jobs, jobs.c.id == applications.c.job_id).outerjoin(
+            job_versions, (job_versions.c.job_id == applications.c.job_id)
+            & (job_versions.c.version == snapshots.c.data["job_version"].as_integer()),
+        ).where(applications.c.job_id != row.job_id,
+                snapshots.c.data["ats_posting_key"].as_string().is_(None))).mappings()
+        duplicate = any(
+            ats_posting_key({**(prior.original or {}), "url": prior.url}, prior.source)
+            == ats_posting
+            for prior in prior_postings
+        )
     if not duplicate and requisition:
         old_postings = conn.execute(select(job_versions.c.data).select_from(applications).join(
             snapshots, snapshots.c.id == applications.c.data["snapshot_id"].as_string(),
@@ -169,7 +197,7 @@ def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_d
         duplicate = any(requisition_key(posting) == requisition for posting in old_postings)
     if duplicate:
         raise DuplicateVacancy("This vacancy already has an application")
-    if existing and existing.status not in {"manual", "held"}:
+    if existing and (existing.status not in {"manual", "held"} or existing.data.get("outcome")):
         raise ReviewConflict("This job already has an application or terminal decision")
     if existing and current_attempt(conn, existing.id):
         raise ReviewConflict("This job already has a submission intent")
@@ -189,15 +217,19 @@ def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_d
     payload = {
         "artifact_id": artifact_id, "pdf_sha256": row.data["pdf_sha256"],
         "tex_sha256": row.data["tex_sha256"], "job_version": row.job_version,
-        "profile_revision": row.profile_revision, "job_url": row.posting.get("url"),
+        "profile_revision": row.profile_revision,
+        "job_url": row.posting.get("employer_url") or row.posting.get("url"),
+        "source_url": row.posting.get("url"),
         "policy_revision": policy(conn)["revision"],
         "vacancy_key": canonical,
-        "form": asdict(prepared) if prepared is not None else None,
+        "form": asdict(prepared or manual_form) if prepared or manual_form else None,
         "materials": materials or {}, "created_at": stamp(now),
         "adapter": "controlled" if controlled else "manual",
     }
     if requisition:
         payload["requisition_key"] = requisition
+    if ats_posting:
+        payload["ats_posting_key"] = ats_posting
     if existing:
         prior_id = existing.data["snapshot_id"]
         prior = snapshot(conn, prior_id)
@@ -216,17 +248,21 @@ def stage(conn, artifact_id, now, *, prepared=None, materials=None, mode="live_d
     return ident
 
 
-def stage_manual_once(engine, now):
-    with transaction(engine) as conn:
+def stage_manual_once(engine, now, public_client=None):
+    with engine.connect() as conn:
         owner = profile_row(conn)
         active = active_match_config(conn, False)
         candidate = conn.execute(
-            select(artifacts.c.id, artifacts.c.job_id, jobs.c.version)
+            select(artifacts.c.id, artifacts.c.job_id, jobs.c.version,
+                   jobs.c.data.label("posting"), jobs.c.source)
             .join(jobs, artifacts.c.job_id == jobs.c.id)
             .outerjoin(applications, applications.c.job_id == jobs.c.id).where(
                 artifacts.c.status == "ready", jobs.c.data["open"].as_boolean().is_(True),
                 artifacts.c.job_version == jobs.c.version,
                 artifacts.c.profile_revision == owner.revision,
+                func.coalesce(jobs.c.data["source_listed"].as_boolean(), True).is_(True),
+                func.coalesce(jobs.c.data["listing_only"].as_boolean(), False).is_(False),
+                func.coalesce(jobs.c.data["location_conflict"].as_boolean(), False).is_(False),
                 jobs.c.data["fixture_profile_revision"].as_integer().is_(None),
                 artifacts.c.data["assessment_config"].as_string() == active if active else True,
                 applications.c.id.is_(None),
@@ -237,18 +273,36 @@ def stage_manual_once(engine, now):
             ).order_by(artifacts.c.data["generated_at"].as_string().asc().nulls_last(),
                        artifacts.c.id).limit(1),
         ).first()
-        if not candidate:
-            return False
+    if not candidate:
+        return False
+    raw = (inspect_greenhouse(public_client, candidate.posting, candidate.source)
+           if public_client is not None else None)
+    with transaction(engine) as conn:
+        if conn.execute(select(applications.c.id).where(
+            applications.c.job_id == candidate.job_id,
+        )).first():
+            return True
         try:
-            stage(conn, candidate.id, now)
+            form = materials = None
+            if raw:
+                artifact = current_artifact(conn, candidate.id)
+                try:
+                    form, materials = greenhouse_plan(conn, artifact.posting, raw, now)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    pass
+            stage(conn, candidate.id, now, manual_form=form, materials=materials)
         except DuplicateVacancy:
-            conn.execute(outbox.insert().values(
-                id=f"manual-stage:{candidate.job_id}:{candidate.version}",
-                status="duplicate", data={
-                    "type": "manual_handoff_duplicate", "job_id": candidate.job_id,
-                },
-            ))
-            record_event(conn, "application.duplicate_alias", None, now, job_id=candidate.job_id)
+            task_id = f"manual-stage:{candidate.job_id}:{candidate.version}"
+            if not conn.execute(select(outbox.c.id).where(outbox.c.id == task_id)).first():
+                conn.execute(outbox.insert().values(
+                    id=task_id, status="duplicate", data={
+                        "type": "manual_handoff_duplicate", "job_id": candidate.job_id,
+                    },
+                ))
+                record_event(conn, "application.duplicate_alias", None, now,
+                             job_id=candidate.job_id)
+        except ReviewConflict:
+            pass
         return True
 
 
@@ -259,7 +313,7 @@ def freshness(conn, frozen, now):
         return "The posting or evidence changed"
     if (row.job_version != frozen["job_version"]
             or row.profile_revision != frozen["profile_revision"]
-            or row.posting.get("url") != frozen["job_url"]):
+            or (row.posting.get("employer_url") or row.posting.get("url")) != frozen["job_url"]):
         return "The posting or evidence changed"
     payload = {key: value for key, value in frozen.items() if key != "hash"}
     if digest(payload) != frozen["hash"]:
@@ -426,6 +480,32 @@ def deliver_one(engine, sender, now=now_utc):
     return True
 
 
+def competing_submission(conn, application_id, frozen):
+    recorded = select(snapshots.c.data).select_from(applications).join(
+        snapshots, snapshots.c.id == applications.c.data["snapshot_id"].as_string(),
+    ).where(
+        applications.c.id != application_id,
+        or_(applications.c.status.in_(("submitting", "submitted", "uncertain")),
+            applications.c.data["submitted_manually_at"].as_string().is_not(None),
+            applications.c.data["outcome"].as_string().in_(
+                ("submitted_manually", "interview", "rejected", "offer", "withdrawn"),
+            )),
+    )
+    current_ats = frozen.get("ats_posting_key")
+    current_requisition = frozen.get("requisition_key")
+    for prior in conn.execute(recorded).scalars():
+        prior_url = prior.get("source_url") or prior.get("job_url")
+        prior_ats = prior.get("ats_posting_key") or ats_posting_key({"url": prior_url})
+        prior_requisition = prior.get("requisition_key")
+        if ((current_ats and current_ats == prior_ats)
+                or (current_requisition and current_requisition == prior_requisition)):
+            return True
+        if (frozen.get("vacancy_key") and frozen["vacancy_key"] == prior.get("vacancy_key")
+                and (not current_requisition or not prior_requisition)):
+            return True
+    return False
+
+
 def claim_one(engine, mode, now):
     if mode != "demo":
         return None
@@ -453,6 +533,8 @@ def claim_one(engine, mode, now):
             if row.status == "pending_review" and not current["auto_submit"]:
                 continue
             reason = freshness(conn, frozen, now)
+            if not reason and competing_submission(conn, row.id, frozen):
+                reason = "This vacancy already has an application submission"
             if current["revision"] != frozen["policy_revision"]:
                 reason = "The review policy changed"
             if row.status == "pending_review" and (
@@ -507,10 +589,14 @@ def run_intent(engine, intent, submit, now=now_utc, *, verify):
                  and row.status == "submitting" and attempt.snapshot_id == row.data["snapshot_id"]
                  and attempt.data["lease_until"] > stamp(now())
                  and not freshness(conn, frozen, now()))
+        duplicate = valid and competing_submission(conn, row.id, frozen)
+        valid = valid and not duplicate
         state = "sending" if valid else "void"
         conn.execute(attempts.update().where(attempts.c.id == intent).values(state=state))
         if not valid:
-            transition(conn, row, "held", now(), reason="Preflight or policy changed")
+            reason = ("This vacancy already has an application submission"
+                      if duplicate else "Preflight or policy changed")
+            transition(conn, row, "held", now(), reason=reason)
             return
     try:
         receipt = submit(intent, frozen, pdf)

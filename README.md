@@ -1,14 +1,13 @@
 # Career Agent
 
 Career Agent is a self-hosted recruitment assistant under development. It stores
-an owner’s career evidence, polls public employer job boards and can assess
-discovered roles against verified facts with a configured OpenAI model.
+career evidence, polls approved employer careers sites and public boards, and
+matches discovered roles against verified records.
 
-External AI is off by default. The completion plan makes local matching of
-real jobs the default production workflow. In the current build, live
-discovery works without an API key and queues jobs for assessment. Automatic
-local assessment of those live jobs is pending. Optional AI assistance through
-the official ChatGPT plan-usage integration is also planned. The current
+External AI is off by default. The live dry-run worker matches recognized
+technical requirements locally. Qualifying assessments can trigger résumé
+compilation and an application package for manual completion. Optional AI
+assistance through the official ChatGPT plan-usage integration is planned. The current
 OpenAI API integration uses separate billing. [Completion plan](COMPLETION_PLAN_V3.md)
 · [ChatGPT Plus billing and limits](https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus)
 
@@ -49,7 +48,7 @@ Copy `.env.example` to `.env` for Compose. Set a private PostgreSQL password
 before storing personal data, generate an owner token with
 `python -c "import secrets; print(secrets.token_urlsafe(32))"`, and place it in
 `CAREER_AGENT_OWNER_TOKEN`. Use `CAREER_AGENT_MODE=live_dry_run` for public
-board discovery, or `demo` to keep only the career bank and sample assessment.
+board discovery, or `demo` for the private career bank and controlled portal.
 For native development, set the same values as environment variables in the
 API and worker terminals. Set the same `DATABASE_URL` for migration, API and
 worker, then run the migration before starting the API.
@@ -88,11 +87,26 @@ To enroll several employers at once, use **Enroll an employer list** with
 CSV headers `employer,board_url`. Each URL must point to a recognized public
 board. Existing registered boards keep their settings.
 
-For a public employer page that permits recurring reads, choose **Employer
-career page** under **Add a public job board**, enter its HTTPS page URL,
-and confirm permission. The worker checks robots rules before requesting
-the page. It polls the enrolled page on the normal source schedule and
-keeps the previous inventory when the response is incomplete or unavailable.
+To discover jobs directly from an employer's site, use **Monitor a company
+careers site**. Enter an approved HTTPS careers section URL such as
+`https://example.com/careers` and confirm that the employer permits recurring
+reads. With **Follow links within this careers section** enabled, the worker
+rotates through up to five linked job pages per poll, checks robots rules,
+and reads structured `JobPosting` data. Previously seen postings stay visible
+after partial scans. For a permitted BambooHR careers URL, select **Render a
+public BambooHR page** and start Compose with
+`docker compose -f compose.yaml -f compose.public-browser.yaml --profile materials up --build --wait`.
+
+Use **Monitor Canadian listings from JobNotifier** to add the Canadian and
+Canada–US listings from its public feed. The discovery worker checks supported
+employer boards for descriptions. Aggregator-only listings stay visible
+with an unverified-details hold. Initial inventory and unknown publication
+dates follow the settings in your profile.
+
+Qualifying Greenhouse applications can include a private preview of the
+employer's public screening form. The preview uses verified information,
+references the prepared PDF, and marks required questions still needing an
+answer. Complete the application on the employer site.
 
 For paid matching, configure `OPENAI_API_KEY`, a structured-output-capable
 `CAREER_AGENT_MATCH_MODEL`, `CAREER_AGENT_MATCH_DAILY_LIMIT` (1–100),
@@ -102,8 +116,9 @@ million tokens in `CAREER_AGENT_MATCH_INPUT_USD_PER_MILLION` and
 description and selected verified facts to OpenAI. It excludes profile contact
 fields, drafts, answers and bullets. Spend estimates use your configured rates
 and can differ from your bill. The application waits for verified facts before
-starting paid matching. Without AI configuration it continues public discovery
-and keeps the jobs queued.
+starting paid matching. Without external AI configuration the live worker
+uses local matching. The local matcher cites verified technical evidence
+and holds requirements it cannot verify.
 
 Use `CAREER_AGENT_AI_TASK_MODELS` to override the model ID and both rates for
 `matching`, `material-drafting`, `resume-evidence-extraction`, or
@@ -234,8 +249,7 @@ résumé for current assessments that pass mandatory eligibility and reach
 evidence; the résumé uses the owner's verified wording. Configure
 `CAREER_AGENT_RESUME_LAYOUT` as `standard` or `compact`, and
 `CAREER_AGENT_RESUME_MAX_PAGES` from 1 to 3 (default 1).
-Open **View compatibility** to preview PDF and LaTeX. The materials preview
-also creates a cover-letter draft on request and checks supplied screening
+Open **View compatibility** to preview PDF and LaTeX and check screening
 questions against approved answers. Use `global`, `employer: Name` or
 `role: Title` for answer reuse scope.
 The career profile can choose the versioned standard or compact template.
@@ -284,8 +298,8 @@ by `npm run typecheck`.
 
 The review worker creates a manual handoff when a current résumé is ready for
 a real posting. Use **Applications and activity** to open the original posting,
-review the exact PDF and LaTeX, save a new package with a cover-letter draft
-and screening answers, and record outcomes. Each version keeps the original
+review the exact PDF and LaTeX, save screening answers and any owner-authored
+letter, and record outcomes. Each version keeps the original
 artifact references and hashes. Run `python -m career_agent.worker --role review`
 as a separate native process, or use the Compose review service.
 

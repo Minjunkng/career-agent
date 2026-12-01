@@ -14,6 +14,7 @@ from sqlalchemy import select
 from career_agent.discovery import Source, update_jobs
 from career_agent.documents import artifacts
 from career_agent.knowledge import Fact, Profile, save_fact
+from career_agent.local_matching import LocalMatchProvider
 from career_agent.matching import (
     Budget,
     Findings,
@@ -40,6 +41,29 @@ def example(evidence_id, **updates):
     })
 
 
+@pytest.mark.parametrize(("posting", "approved", "eligibility", "levels"), [
+    ("Required qualifications:\nPython and SQL.\nPreferred qualifications:\nDocker.",
+     "Built Python reports. Validated SQL data. Used Docker.", "met", ["direct", "direct"]),
+    ("Python required. Applicants must be authorized to work in Canada.",
+     "Built Python reports.", "unknown", ["direct", "unknown"]),
+    ("PostgreSQL required.", "Built reports using MySQL.", "unknown", ["unknown"]),
+    ("SQL required.", "Built reports using PostgreSQL.", "met", ["direct"]),
+    ("Python required.", "No Python experience.", "unknown", ["unknown"]),
+    ("Python preferred.", "Built Python reports.", "unknown", ["direct"]),
+])
+def test_local_matching_uses_verbatim_evidence_and_holds_uncertainty(
+    posting, approved, eligibility, levels,
+):
+    evidence = [{"id": "verified-1", "text": approved}]
+    findings, usage = LocalMatchProvider().assess(posting, evidence)
+    outcome = evaluate(findings, posting, evidence, require_excerpts=True, require_mandatory=True)
+    assert usage is None and outcome["eligibility"] == eligibility
+    assert [item["level"] for item in outcome["requirements"]] == levels
+    for item in outcome["requirements"]:
+        for excerpt in item["evidence_quotes"]:
+            assert excerpt["text"] in approved and excerpt["evidence_id"] == "verified-1"
+
+
 def test_scoring_rejects_unknown_evidence_and_holds_unknown_mandatory():
     assert evaluate(
         Findings(requirements=[example("unused", level="unknown", evidence_ids=[])]),
@@ -53,11 +77,6 @@ def test_scoring_rejects_unknown_evidence_and_holds_unknown_mandatory():
         evaluate(
             Findings(requirements=[example("verified")], resume_evidence_order=["uncited"]),
             "SQL required", [{"id": "verified"}, {"id": "uncited"}],
-        )
-    with pytest.raises(ValueError, match="cover letter evidence ranking"):
-        evaluate(
-            Findings(requirements=[example("verified")], letter_evidence_order=["unsupported"]),
-            "SQL required", [{"id": "verified"}],
         )
     with pytest.raises(ValueError, match="evidence excerpt"):
         evaluate(Findings(requirements=[example("verified", evidence_quotes=[
@@ -210,6 +229,47 @@ def test_rejected_provider_result_cannot_produce_a_resume(database_target, monke
         assert conn.execute(select(artifacts)).first() is None
         retry = conn.execute(select(outbox.c.data).where(outbox.c.status == "retry")).scalar_one()
         assert retry["error"] == "AI request failed or did not pass evidence validation"
+
+
+@pytest.mark.parametrize("blocked_budget", [False, True], ids=["outage", "budget"])
+def test_scheduled_matching_uses_local_evidence_when_paid_inference_is_unavailable(
+    database_target, monkeypatch, blocked_budget,
+):
+    monkeypatch.setenv("DATABASE_URL", database_target)
+    command.upgrade(Config("alembic.ini"), "head")
+    engine = database(database_target)
+    with transaction(engine) as conn:
+        save_fact(conn, Fact(kind="skill", title="SQL", text="Built SQL reports.",
+                             provenance="Synthetic work log"), "fact", 1, "verified", insert=True)
+        for source in [
+            Source(adapter="greenhouse", board="fixture", employer="Example"),
+            Source(adapter="job_notifier", board="canada", employer="JobNotifier",
+                   page_polling_permitted=True),
+        ]:
+            update_jobs(conn, source, {"1": {
+                "title": "Analyst", "description": "SQL required", "listing_only": False,
+            }}, datetime.now(UTC))
+
+    class UnavailableProvider:
+        model = "unavailable-provider"
+        calls = 0
+
+        def assess(self, *_):
+            self.calls += 1
+            raise ValueError("Synthetic provider outage")
+
+    provider = UnavailableProvider()
+    fallback = LocalMatchProvider()
+    budget = Budget("0.000001" if blocked_budget else "1", "2", "5")
+    activate_match_config(engine, provider, False)
+    for _ in range(2):
+        assert analyze_once(engine, provider, 3, budget, fallback=fallback)
+    with engine.connect() as conn:
+        matches = conn.execute(select(assessments.c.data)).scalars().all()
+    assert len(matches) == 2
+    assert all(row["model"] == fallback.model and row["eligibility"] == "met"
+               and row["fallback_reason"] for row in matches)
+    assert provider.calls == (0 if blocked_budget else 2)
 
 
 def test_explicit_hard_preferences_and_soft_fit():

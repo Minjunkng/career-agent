@@ -16,6 +16,7 @@ from career_agent.controlled_demo import ControlledMatchProvider, seed_controlle
 from career_agent.discovery import Source, discover, poll_once
 from career_agent.documents import configured_compiler, generate_once
 from career_agent.isolated_browser import ORIGIN
+from career_agent.local_matching import LocalMatchProvider
 from career_agent.matching import (
     activate_match_config,
     analyze_once,
@@ -25,6 +26,7 @@ from career_agent.matching import (
 from career_agent.notifications import configured_sender
 from career_agent.preparation import prepare_controlled_once
 from career_agent.privacy import prune_import_sources
+from career_agent.rendered_careers import rendered_browser
 from career_agent.review import (
     claim_one,
     deliver_one,
@@ -42,11 +44,11 @@ from career_agent.storage import database, database_url
 from career_agent.worker_health import write_heartbeat
 
 
-def review_once(engine, mode, sender, adapter=None, browser=None, now=now_utc):
+def review_once(engine, mode, sender, adapter=None, browser=None, now=now_utc, public_client=None):
     worked = recover_one(engine, now())
     worked |= invalidate_one(engine, now())
     if mode == "live_dry_run":
-        worked |= stage_manual_once(engine, now())
+        worked |= stage_manual_once(engine, now(), public_client=public_client)
     worked |= deliver_one(engine, sender, now)
     if mode == "demo" and adapter:
         if intent := claim_one(engine, mode, now()):
@@ -105,16 +107,19 @@ def main():
             changed = seed_controlled_demo(engine, adapter, now_utc())
             print("Seeded the controlled demo." if changed else "Controlled demo already seeded.")
             return
-        provider = budget = None
+        provider = budget = fallback = None
         if args.role in {"all", "analysis"}:
             if controlled:
                 provider = ControlledMatchProvider()
             elif settings.mode != "demo":
+                fallback = LocalMatchProvider()
                 provider, budget = configured_ai()
+                if provider is None:
+                    provider, fallback = fallback, None
         limit = 100 if controlled else (
-            int(os.getenv("CAREER_AGENT_MATCH_DAILY_LIMIT", "0")) if provider else 0
+            int(os.getenv("CAREER_AGENT_MATCH_DAILY_LIMIT", "0")) if budget else None
         )
-        if provider and not 1 <= limit <= 100:
+        if budget and not 1 <= limit <= 100:
             raise ValueError("AI matching requires an explicit daily call limit from 1 to 100")
         concurrency = int(os.getenv("CAREER_AGENT_MATCH_CONCURRENCY", "1")) if provider else 1
         if provider and not 1 <= concurrency <= 10:
@@ -127,6 +132,10 @@ def main():
             raise ValueError("The résumé generation threshold must be between 1 and 100")
         review = args.role in {"all", "review"}
         sender = (inbox_delivery if controlled else configured_sender()) if review else None
+        discovery = settings.mode != "demo" and args.role in {"all", "discovery"}
+        renderer = None
+        if discovery and os.getenv("CAREER_AGENT_RENDER_PUBLIC_PAGES") == "1":
+            renderer = resources.enter_context(rendered_browser())
         browser = None
         if socket_path and review:
             broker = resources.enter_context(httpx.Client(
@@ -142,8 +151,9 @@ def main():
             browser = playwright.chromium.launch(channel=channel)
             resources.callback(browser.close)
         capabilities = {
-            "discovery": settings.mode != "demo" and args.role in {"all", "discovery"},
+            "discovery": discovery, "rendered_discovery": renderer is not None,
             "analysis": provider is not None, "materials": compiler is not None,
+            "local_matching": isinstance(provider, LocalMatchProvider),
             "review": review, "controlled_portal": review and adapter is not None,
             "isolated_browser": review and socket_path is not None,
             "smtp": sender is not None and sender is not inbox_delivery,
@@ -173,17 +183,17 @@ def main():
                     write_heartbeat(engine, args.role, capabilities, now_utc(), ai_limits=ai_limits)
                     last_heartbeat = time.monotonic()
                 if review and not stopping.is_set():
-                    worked |= review_once(engine, settings.mode, sender, adapter, browser)
+                    worked |= review_once(engine, settings.mode, sender, adapter, browser,
+                                          public_client=client)
                     if time.monotonic() - last_retention_check >= 3600:
                         prune_import_sources(engine, now_utc())
                         last_retention_check = time.monotonic()
-                if (not stopping.is_set() and settings.mode != "demo"
-                        and args.role in {"all", "discovery"}):
-                    worked |= poll_once(engine, client)
+                if not stopping.is_set() and discovery:
+                    worked |= poll_once(engine, client, renderer)
                 if provider and not stopping.is_set():
                     worked |= analyze_once(engine, provider, limit, budget,
                                            fixture_only=bool(controlled),
-                                           concurrency_limit=concurrency)
+                                           concurrency_limit=concurrency, fallback=fallback)
                 if compiler and not stopping.is_set():
                     worked |= generate_once(engine, compiler, threshold,
                                             fixture_only=bool(controlled))

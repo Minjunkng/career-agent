@@ -8,6 +8,12 @@ write results after another process takes its lease. A matching worker uses
 the same transaction discipline for dated quotas, reservations and claim
 tokens. SQLite is supported for native development and smoke tests.
 
+JobNotifier's employer detail cursor advances in the same transaction as
+the inventory and source health update. Discovery preserves upstream IDs
+and observed geography alongside employer-provided descriptions. A missing
+aggregator observation only delists that source observation and holds
+downstream work until employer status can be verified.
+
 The single-owner installation uses the existing workspace row to serialize
 short writes. Database-backed leases avoid introducing a second state store
 or requiring Redis for initial discovery and matching. Loads large enough to
@@ -32,6 +38,11 @@ date. Failed or interrupted requests may retain a charge reservation because
 the provider can bill them. Historical shared usage remains in the shared
 ledger. Task totals begin when task accounting is installed. No live AI
 credential is shared with the frontend or discovery adapters.
+
+Scheduled matching uses the local evidence provider when the connected
+provider is unavailable or its quota is exhausted. The assessment records
+which provider ran and why the fallback was used. An attempted paid call
+keeps its own accounting even when local matching completes the job.
 
 Each paid request acquires a uniquely keyed concurrency lease in the same
 transaction as its spend reservation. A shared workspace quota row stores

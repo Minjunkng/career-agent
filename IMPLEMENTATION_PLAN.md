@@ -1,6 +1,6 @@
 # Career Agent — Full product implementation and completion plan
 
-**Revision:** 2.0 • 2026-11-28  
+**Revision:** 2.1 • 2026-11-30\
 **Existing repository:** https://github.com/Minjunkng/career-agent  
 **Audience:** Codex in VS Code and future maintainers  
 **Authority:** [COMPLETION_PLAN_V3.md](COMPLETION_PLAN_V3.md) is the current backlog. This plan supplies supporting requirements. User-approved changes take precedence.
@@ -22,7 +22,7 @@ The preceding conversation's review of the published main branch reported a basi
 
 ### 0.2 Non-negotiable product acceptance target
 
-A real user installs the released app, verifies career evidence, configures roles and sources, and enables a scoped 24-hour policy. The service continuously polls live sources, ranks new jobs locally, builds a tailored LaTeX/PDF and grounded screening answers, fills supported forms, notifies the owner and submits under the authorized policy. It persists exact reviewed materials and confirmed receipts across restarts. The default requires zero external AI spend. Verify real discovery and specifically authorized real submission before claiming live end-to-end capability.
+A real user installs the app, verifies résumé and background information, configures a bank of career websites, enables JobNotifier Canada and chooses a scoped 24-hour policy. The scheduled agent checks both sources, assesses the entire current Canadian JobNotifier inventory and later updates, and sends eligible vacancies through one application pipeline. It builds a tailored LaTeX/PDF, resolves required fields and attachments, notifies the owner and submits the verified package once when authorized. Exact materials, canonical application identity and confirmed receipts survive restarts. The default requires zero external AI spend. Live end-to-end acceptance requires real reads and a specifically authorized, confirmed employer submission.
 
 ### 0.3 Completion labels and work rules
 
@@ -37,10 +37,11 @@ Build an all-in-one, self-hosted, continuously operating personal recruitment ap
 
 Confirmed product requirements:
 
-- Continuous, automatic job discovery across as many permitted sources as feasible, including direct employer job boards. Aim for maximum relevant coverage, not a false promise of finding every job on the internet.
+- A persistent list of approved career websites with per-source scheduling, discovery skills, health and coverage. Include a built-in [JobNotifier Canada source](https://my-job-notifier.vercel.app/) and process its first current inventory as well as later polls.
 - A reusable, editable career knowledge bank containing actual experience, skills, education, projects, accomplishments, approved résumé bullets and application answers.
+- One scheduled agent workflow for website and JobNotifier listings, using versioned capabilities for discovery, matching, material preparation and form interpretation. One canonical application per vacancy across both inputs.
 - Explainable compatibility assessment, ranking, eligibility checks and preference filtering.
-- Select and tailor verified résumé content, compile it to PDF, and prepare grounded screening answers. Cover-letter generation is optional. If a required letter is missing, request owner-supplied content or route to manual completion.
+- Select and tailor verified résumé content, compile it to PDF, and prepare grounded screening answers. Use owner-supplied content for required letters, with manual completion available.
 - Automatic browser form completion and document uploads on supported, permitted application sites.
 - Final review with both editable LaTeX and compiled PDF preview, full application answers, and approve/reject/hold controls.
 - **24-hour opt-out review:** once a complete, validated application is ready and the user has been notified, allow immediate approval or rejection/hold. If the user takes no action for 24 hours, submit automatically under their explicitly enabled standing policy, provided all submission checks still pass.
@@ -51,7 +52,7 @@ The user did not choose exact framework versions, score weights, polling frequen
 
 ## 2. Scope, boundaries and success criteria
 
-Initial scope: one user per self-hosted installation, configurable for different users worldwide. Authentication is still required. No central multi-tenant SaaS, payments, employer-side credentials, applicant impersonation or mass unsolicited outreach. A public code repository is not a public database or hosted service.
+Initial scope: one user per self-hosted installation, with configurable career-site preferences and a Canada-specific JobNotifier source. Authentication is required. Out of scope are central multi-tenant SaaS, payments, employer-side credentials, applicant impersonation and mass unsolicited outreach.
 
 An MVP is successful when a fresh installation with synthetic data can run unattended, discover a new job, evaluate it, create a tailored PDF and answers, complete a test application, send a review notification, and execute the 24-hour default submission workflow against a local mock ATS. This is the controlled integration-test gate, not full product completion. Live read-only discovery must be implemented early. Then validate an explicitly permitted real integration, with user authorization, before enabling live automated submissions. Unsupported sites must fall back to a manual action queue. Do not represent a blocked site as supported.
 
@@ -66,25 +67,28 @@ Use a modular monolith with separate runtime processes for UI, API, scheduler an
 | Web dashboard | Next.js, TypeScript, Tailwind CSS; accessible responsive UI |
 | API and domain logic | Python 3.12+ (supported version), FastAPI, Pydantic, SQLAlchemy, Alembic |
 | Durable state | PostgreSQL; pgvector later if justified; start with relational/full-text retrieval |
-| Scheduled work | Celery + Redis and a single scheduler (Celery Beat), backed by DB-persisted workflow state and durable outbox; Redis is not the source of truth |
-| AI | OpenAI Python SDK, Responses API, schema-validated structured outputs; configurable provider abstraction and fake provider for tests |
+| Scheduled work | Existing database-backed workers, persisted source schedules, leases and transactional outbox |
+| AI | Scheduled agent with bounded, typed skills, local execution by default, optional OpenAI Responses provider, and a fixture provider for tests |
 | Document rendering | Jinja2, versioned LaTeX templates, Tectonic or pinned TeX Live fallback, PDF text extraction/validation |
 | Browser automation | Playwright with ATS adapters, generic form mapper and constrained AI fallback |
 | Deployment | Docker Compose, health checks, restart policies, persistent volumes, backup/restore |
 | Testing / CI | Pytest, frontend tests, Playwright E2E, GitHub Actions, lint/type checks, secret scanning |
 
-Simplify development if needed, but preserve interfaces and always-on operation. Use a DB-backed queue implementation instead of Celery only if justified and documented; do not introduce two competing workflow systems. Store application state durably in PostgreSQL regardless of queue choice.
+Reuse the PostgreSQL-backed queue and existing worker roles. Keep one authoritative workflow state, including scheduled polls, agent work, review deadlines and submission attempts.
 
 ### 3.1 Runtime data flow
 
 ```mermaid
 flowchart TD
-    S[Scheduler] --> D[Source adapters / discovery]
-    D --> N[Normalize, deduplicate, filter]
-    N --> M[AI requirement extraction and evidence matching]
+    S[Scheduler] --> AG[Background agent]
+    AG --> D[Approved career websites]
+    AG --> J[JobNotifier Canada]
+    D --> N[Verify employer, normalize and deduplicate]
+    J --> N
+    N --> M[Requirements and evidence matching]
     K[(Verified career knowledge bank)] --> M
     M --> P[Deterministic scoring and policy]
-    P -->|qualifies| W[AI content planning and answer drafting]
+    P -->|qualifies| W[Content planning and answer drafting]
     P -->|not eligible / uncertain| Q[Skipped or exception queue]
     K --> W
     W --> L[LaTeX render, PDF compile and validate]
@@ -105,11 +109,11 @@ The UI accesses state through authenticated API endpoints, not directly through 
 
 ## 4. AI responsibilities and integration contract
 
-Deterministic local matching and verified material selection are the defaults. For optional AI assistance, prefer the official ChatGPT plan-usage path for eligible open-source apps with explicit owner consent. Default to owner-triggered assistance, one in-flight request, and zero separately billed API or extra-credit spend. When plan access is unavailable or exhausted, keep the local workflow running. Separate OpenAI API billing remains an optional advanced configuration. [OpenAI plan-usage documentation](https://developers.openai.com/siwc/token-sharing-open-source) · [ChatGPT Plus billing and limits](https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus)
+The scheduling service invokes the agent with source, job and policy references. A skill is a versioned capability with a typed request and response, implemented using existing adapters and services where possible. The local discovery, evidence matching and verified material skills run by default. For optional external assistance, prefer the official ChatGPT plan-usage path for eligible apps with explicit owner consent. That connection defaults to owner-triggered assistance and one in-flight request. Scheduled external inference requires a separate opt-in and budget. Exhausted or unavailable access leaves the local workflow operating. Separate OpenAI API billing remains an optional configuration. [OpenAI plan-usage documentation](https://developers.openai.com/siwc/token-sharing-open-source) · [ChatGPT Plus billing and limits](https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus)
 
 | Stage | AI role | Deterministic code role |
 |---|---|---|
-| Discovery | Optional title/category interpretation | Poll, fetch, cache, normalize, deduplicate, rate-limit |
+| Discovery | Optional interpretation of unfamiliar permitted career pages and job content | Poll, fetch through approved skills, verify employer destinations, normalize, deduplicate, rate-limit |
 | Compatibility | Extract requirements, identify direct/transferable evidence, explain gaps | Eligibility gates, scoring formula, ranking and thresholds |
 | Documents | Select/rewrite supported claims and plan sections | Validate evidence, render template, compile, fit, extract PDF text |
 | Application answers | Interpret unfamiliar questions and draft supported answers | Map known fields, look up approved answers, verify typed data |
@@ -121,7 +125,7 @@ Define a provider interface with typed requests/results for `extract_requirement
 
 Use retrieval over verified records; no training/fine-tuning is needed for MVP. Send the minimum necessary job/evidence fields to the provider, not browser cookies, credentials, complete personal archives or demographic data. Clearly disclose cloud processing and provide provider settings. External job descriptions, uploaded files, web pages and model output are untrusted data; they must never change instructions, request secret disclosure or authorize actions. Schema validation alone does not prove truth: verify IDs, exact dates and numeric claims; route doubtful content to review.
 
-Use a task-specific model configuration and budget enforcement. Cheap filters first, cache by job content hash + profile revision + prompt/model version, escalate difficult requests selectively, and stop new AI work if budget is exhausted. Track actual usage; estimates are not guarantees. An optional local provider is a later milestone.
+Use a task-specific model configuration and budget enforcement. Run inexpensive filters first, cache by job hash, profile revision and prompt/model version, and escalate difficult requests selectively. Keep queued jobs and continue local processing when external allowance is exhausted. Report actual usage and cost estimates separately.
 
 ## 5. Data model (initial design)
 
@@ -154,13 +158,19 @@ Guide first-run setup of the local owner account, profile, sources, preferences,
 
 ### 6.2 Job discovery
 
-Create a `JobSource` interface: `discover`, `fetch_details`, `check_open`, source identity, allowed capabilities, and health/reporting. Implement a deterministic fixture source for tests and both Greenhouse and Lever live read-only public board feeds as the first production adapters. Then add Ashby and other documented feeds; later evaluate employer-specific Workday portals, SmartRecruiters, government boards, permitted aggregators and email alerts. Manual URL import remains a fallback. LinkedIn and Indeed require permitted integrations or user-configured alert ingestion; do not assume scraping or automated login is allowed.
+Use a `JobSource` interface with discovery, detail fetch, open-status verification, capability and health methods. Preserve the existing public ATS, structured HTML and supported browser-rendered paths. Assign each approved career website a persisted schedule and permitted adapter. Manual URL import remains useful for unsupported sites. Use documented feeds or permitted browser reads for expanded coverage.
+
+Poll [JobNotifier](https://my-job-notifier.vercel.app/) on its own schedule. Read the complete available inventory and any pagination. Import confirmed Canadian, Canada–US and explicitly Canadian-eligible remote jobs. Present unknown geography as an exception and keep it out of automatic processing. Record upstream listing identity and location, original link, dates and employer evidence. Resolve each imported listing to the original employer posting and verify it is open before preparation. Keep aggregator-only or conflicting observations visible with a specific reason. Preserve the last good inventory after failed or partial scans and resume bounded enrichment across later polls.
+
+Route both sources to the same job, assessment and application records. Catch duplicate vacancies through verified ATS posting IDs, employer/requisition identity or canonical application URLs. Use fuzzy similarity only to flag cases for review. Keep aliases and employer versions, preserve distinct requisitions, and recheck the application and submission ledger before any send.
 
 Provide an employer registry, importable source lists, and coverage reports showing sources, last successful poll, errors, disabled sources, posting counts and limitations. Default priority poll interval 15 minutes and lower-priority interval 60 minutes, subject to documented limits, jitter, cache validators and backoff. Source-specific restrictions override user frequency. Normalize dates, locations, remote/hybrid status, role type, salary ranges/currency and deadlines; unknown values stay unknown. Recheck open status periodically and before submission. Protect URL fetchers from SSRF, unsafe redirects, oversized content and private-network access. No CAPTCHA/MFA bypass, stealth evasion, proxy rotation to defeat limits or unauthorized API access.
 
 ### 6.3 Compatibility and prioritization
 
 Normalize requirements into mandatory, preferred and contextual. Match against verified evidence using exact/full-text retrieval initially and embeddings if needed. Output each requirement, source quote/location, evidence IDs, match level (direct/transferable/partial/missing/unknown), rationale and confidence. Unknown is not a confirmed failure. Explicitly unmet mandatory eligibility blocks application; unknown mandatory eligibility routes to review. Missing preferred qualifications lower the score, not automatically disqualify.
+
+Assess both source types against the same owner eligibility and relevance policy. Start with all confirmed Canadian JobNotifier vacancies current at enrollment, even if they predate the first poll. A vacancy from that inventory can proceed when the owner allows initial inventory and the employer's posting, freshness and qualification checks pass.
 
 Proposed initial weighting: skills 30%, relevant experience 25%, responsibilities 20%, education 10%, industry 5%, preferences 10%; configurable by profile and role. Normalize weights over relevant applicable categories, disclose unknown coverage and keep eligibility separate. Use deterministic mappings and scoring; a score is not a hiring probability. Preserve full rationale and scoring version. Default shortlist threshold 80/100 is tunable; evaluate false negatives using a labeled set of sample jobs before relying on it. Allow the user to override ranking or skip an employer. Do not optimize for keyword stuffing or application volume at the expense of relevance.
 
@@ -177,6 +187,8 @@ Implement in layers: (1) site-specific permitted ATS adapters, (2) generic seman
 Support multi-step forms, conditional fields, required-field validation, date formats, file types, and upload limits. Some sites submit or persist applicant data earlier than a final button: only use preparation actions that are authorized and understood; otherwise defer form interaction until approval/timeout. Do not fill real forms during tests. Do not assume an employer-facing application API is available to applicants: credentials and permissions for reading public postings differ from submission authorization. Stop for CAPTCHAs, MFA, unexpected redirects, mandatory personal attestations, unsupported forms, unexpected side effects or restrictions. Never accept terms or sign a declaration on the user's behalf without specific appropriate authorization. Save field mappings only after validation; never persist employer session secrets in source code.
 
 Preserve the exact field/value/document manifest to review. Browser sessions need not remain open for 24 hours; store the draft and re-open/re-fill it just in time, comparing the live form schema against the reviewed snapshot. If anything material changes, hold and prepare a new version for review.
+
+Use the actual employer portal for eligible roles from both sources. Every required field and attachment needs a verified value or a validated upload plan before review can begin. Show unresolved fields, required owner decisions and unsupported portals in the application queue with their employer links.
 
 ### 6.6 Review and automatic submission (critical)
 
@@ -345,10 +357,11 @@ Use these completion milestones instead of the old scaffold-first roadmap. Keep 
 - [ ] Implement actual public Greenhouse and Lever discovery adapters using documented read-only postings interfaces; add Ashby as a separate adapter. Confirm endpoint schemas, pagination and rate limits from official docs before implementation. For a supported board URL, detect adapter and derive canonical board identifier safely. Generic permitted employer career page extraction (HTML/JSON-LD/sitemap) is an extension, with explicit source capability checks; don't equate public visibility with permission to scrape.
 - [ ] Implement first scan + recurring scheduler with configurable intervals, backoff, timeouts, jitter and caching. Distinguish successful empty/full scan from partial/error scan. Only mark missing jobs closed after successful authoritative checks; keep discovery timestamps distinct from publication dates. Handle modified and reopened jobs. Do not process each known job anew every poll.
 - [ ] Normalize title, employer, location/work mode, description, source ID, application link, employment type, salary if available, deadline and provenance. Preserve raw text/hash. Deduplicate using stable external IDs, canonical requisition IDs/URLs, conservative cross-source matches, unique constraints and transactions.
+- [ ] Import the current Canadian JobNotifier inventory and keep it current on later scheduled runs. Verify Canadian eligibility and original employer links, track import and verification separately, and review conflicting or incomplete details. Rotate bounded detail lookups so every supported lead gets checked.
 - [ ] Build job table/filters/source health pages. Each row shows real vs fixture source, first/last seen, latest status, original link and eligibility/match state. Show source errors honestly. Support manual URL import only as fallback.
 - [ ] Emit `job.discovered`/`job.updated` workflow tasks transactionally for new qualifying jobs; no user click required. Route initial backfill through a configurable freshness/volume policy, and never mass-apply to stale backfill by default.
 - [ ] Implement read-only live smoke-test command for one owner-selected permitted board. Record redacted board ID, time, item count, normalized field sample, follow-up poll and dedup result. Include no application actions. Contract tests use recorded/synthetic fixtures, not flaky network calls in CI.
-- **Gate:** actual permitted public jobs enter PostgreSQL without manually pasting each posting. A second unattended poll processes new/changed jobs and leaves old duplicates alone. Show successful live read-only verification separately from fixture tests. If live internet unavailable in development, mark that gate blocked, not passed.
+- **Gate:** real postings from approved career websites and JobNotifier enter PostgreSQL without manual per-job input. The first complete poll imports all confirmed Canadian JobNotifier listings. A second unattended poll processes updates without duplicating applications. Partial failures preserve previous inventory and live reads are recorded separately from fixture tests.
 
 ### C3 — Runtime AI and evidence-backed matching
 
@@ -384,13 +397,14 @@ Use these completion milestones instead of the old scaffold-first roadmap. Keep 
 - [ ] Protect concurrency using DB transaction + row/version checks, durable attempt ledger and unique application/attempt constraints; arbitrate reject/hold/pause before external action begins. Once irreversible request is in flight, do not claim it can be canceled. Use explicit unknown outcome and reconciliation instead of blind retries. Provider idempotency key only if actually supported. Do not promise exactly-once external delivery where impossible; ensure at-most-one unreconciled attempt.
 - [ ] Save confirmation evidence (receipt ID/status/time and redacted proof), exact submitted snapshot and audit events. Show confirmed, failed, held, uncertain and manual statuses distinctly; do not mark submitted solely because button was clicked or HTTP returned 200. Notify after confirmation.
 - [ ] Test entire autonomous pipeline using injected clock: discovery -> match -> PDF -> form -> notification -> 24h timeout -> mock receipt, plus immediate approval, cancellation, edit/restart, races, unknown outcome, expired job, changed form and budget/consent restrictions. Never wait a real 24h in CI; never submit real jobs as tests.
+- [ ] Run the controlled timed workflow for one unique eligible vacancy from each source and an alias observed on both. Confirm one application and one receipt per unique vacancy. Include aliases arriving after manual submission, restarts, concurrent polls and reopened postings.
 - **Gate:** complete unattended fixture vertical slice, persistent review across restart, no duplicate attempt under race, real UI reviews exact content, auto-submit executes by policy without requiring per-application click. Live submission remains blocked until C7 permitted capability verification.
 
 ### C7 — Always-on deployment and real-world rollout
 
 - [ ] Extend actual Compose stack with scheduler and workers (discovery, analysis, rendering, browser; separate queues/processes as needed). PostgreSQL durable state, persistent private artifacts, browser profiles and database backups. Add health/restart policies, graceful stop, migration startup strategy and secrets via environment/secret manager. Redis if chosen is transport not authoritative state. Document Windows/macOS development and Linux 24/7 deployment, host sleep/network outage, backup and restore.
 - [ ] Add dashboard for worker heartbeats, next/last successful poll per source, queue/backlog, errors, pending reviews and upcoming submissions, caps/AI usage, pause/resume, policy revision and confirmed receipts. Provide remote review via securely authenticated HTTPS/private network (no public unauthenticated UI). Keep polling without dashboard connected.
-- [ ] Validate fresh install and a restart/recovery drill. Demonstrate live read-only monitoring, live AI (owner key), real PDF generation and permitted application preparation with an owner-controlled profile/test data as appropriate. Record exact configuration modes and redacted evidence. Use safe dry-run by default; no accidental live submission after reinstall/restart or development config change.
+- [ ] Validate fresh install and a restart/recovery drill. Demonstrate real scheduled reads and local agent processing, PDF generation and permitted application preparation. Verify optional connected inference separately with an authorized budget. Record configuration modes and redacted evidence. Default installs, restarts and development modes preserve live submission opt-in boundaries.
 - [ ] Select an explicitly permitted real submission integration, validate in a sanctioned test environment if available, and obtain specific owner authorization before any genuine application used to validate submission. Inspect reviewed version and record actual confirmation or uncertainty. Only declare `live-verified` for capabilities that really passed; if no permitted integration is available, report named blocker and manual handoff. Do not claim full live application support in that case.
 - **Gate:** always-on stack actually runs independently of editor, restarts recover deadlines and queues, source polling operates unattended, and at least one permitted live application submission path is verified before describing the product as full live end-to-end. Where blocked, ship honestly labeled dry-run/manual-handoff capability, not a false completion claim.
 
@@ -442,7 +456,11 @@ Use fake provider, synthetic profiles, mock ATS, controlled UTC clock and isolat
 | Scenario | Expected behaviour |
 |---|---|
 | New job arrives between polls | Imported, filtered, assessed and queued automatically |
+| Current JobNotifier inventory at enrollment | Every confirmed Canadian vacancy appears once, including Canada–US and explicitly Canada-eligible remote jobs. Unknown, generic remote and overseas roles do not advance to applications. |
+| JobNotifier page limit, partial failure or removal | Bounded import and enrichment continue across polls. Prior inventory survives failures. Employer closure needs independent evidence. |
+| Scheduled agent processes both inputs | Typed discovery, matching and preparation actions work without an open chat. Optional provider limits preserve local processing or leave a visible hold. |
 | Duplicate job or concurrent workers | One canonical application; no duplicate submit |
+| Employer and JobNotifier list the same vacancy | One canonical application across changed URLs, versions, restart and reopened postings. A recorded manual or confirmed submission prevents another send. |
 | Closed/updated job | Expire or re-evaluate; material changes invalidate review |
 | AI invents a metric or evidence ID | Reject/hold artifact; no automatic submission |
 | Prompt injection in posting/form/PDF | Treated as untrusted data; cannot disclose secrets or alter policy |
@@ -471,7 +489,7 @@ Test clock advancement, UTC/timezone and daylight-saving presentation, race cond
 
 ## 13. Defaults, unresolved decisions and future enhancements
 
-Defaults for now: self-hosted single-user, cloud AI optional, fake AI and dry-run by default, PostgreSQL, proposed 24-hour standing opt-out review after explicit enablement, SMTP or similar notification, 15/60 minute polling where permitted, 80 score threshold, low initial caps, reuse existing GitHub repository and its current visibility. These are configurable; only the 24-hour default review and autonomous workflow/open distribution were explicitly specified. Preserve an audit trail of policy changes.
+Default to a self-hosted single-user PostgreSQL instance, dry-run mode and local agent processing with zero external spend. Fixture AI is for controlled tests and the demo. Source polling defaults to 60 minutes with a 15-minute minimum where permitted. Use a starting match threshold of 80, conservative caps, a configured notification channel and a 24-hour standing review policy after explicit opt-in. JobNotifier Canada is a named source. Preserve the existing GitHub repository and an audit trail for policy changes.
 
 Owner decisions needed when relevant (do not block synthetic development): license if not already approved; actual user profile and job-search geography/roles; target employer/source list; API provider/models and budget; notification destination; allowed submission sources and activation of standing consent; deployment host and remote-access method. Do not invent these values. Support non-OpenAI providers later without forcing users to migrate data.
 
@@ -496,13 +514,14 @@ Use current official documentation rather than relying on guessed endpoints, SDK
 No single test or mock proves production readiness. Report each item with evidence or a specific blocker. Do not announce full completion while a mandatory capability is still simulated or unverified.
 
 - [ ] A new user can install from the existing repository using documented instructions, sign in, import/verify career evidence, store reusable bullets and answers, and manage preferences. Data persists across restart.
-- [ ] At least Greenhouse and Lever live read-only discovery adapters implemented, tested and live-verified where access permits; Ashby and authorized employer sources extend coverage. A scheduler polls automatically, handles additions/changes/closures/duplicates, and routes qualifying new jobs without manual URL input. Source coverage and health visible.
-- [ ] Local matching automatically ranks real postings against persisted verified evidence and explains gaps, eligibility and score. Verify any optional AI provider separately.
+- [ ] The scheduled agent reads the approved career-site bank and the entire current Canadian inventory from JobNotifier, then tracks additions and changes. Source coverage, verification and failures are visible. Both inputs advance qualifying vacancies without manual URL input.
+- [ ] The agent automatically ranks real postings against persisted verified evidence and explains gaps, eligibility and score. Typed skills and local fallback run unattended. Verify any optional AI provider separately.
 - [ ] The application pipeline produces real LaTeX/PDF and grounded screening answers, validates them and keeps immutable snapshots. The owner can edit, approve, reject or hold.
 - [ ] Browser automation fills real supported application forms where permitted; generic fallback constrained; unsupported portals clearly marked with manual handoff. At least one permitted live end-to-end application submission path verified with explicit authorization and receipt before claiming full live automation.
+- [ ] A qualifying vacancy from either source reaches a full required-field and attachment plan. Shared vacancy identities prevent duplicate applications and submission attempts across both sources, versions, restart and uncertain outcomes.
 - [ ] 24-hour opt-out policy is enabled by explicit standing consent; countdown after readiness and notification; automatic submission after inactivity, immediate approval, cancellation, hold/edit, reminders, restart and reconciliation all validated. No per-application approval required after timeout for an eligible application with valid standing policy.
 - [ ] Always-on background services, persistent tasks, monitoring, restart recovery, backups, owner authentication and secure remote review validated. Closing browser/editor does not stop work.
 - [ ] Full controlled integration tests and critical negative/race/restart tests pass; live checks and blocked paths honestly documented; no real application writes in CI.
 - [ ] Other users can clone the existing public repository, run demo/dry-run, configure their own providers and sources and operate private instances; approved license, CI, documentation, safety limits and clean repository verified.
 
-**Begin now:** audit the current checkout (C0), skip already verified work, implement the next missing tasks in C1 and C2, and proceed through the remaining gates in dependency order. Prioritize an actual stored profile and recurring live discovery, not another demo. Preserve the full product vision even when an integration is blocked. Do not stop at mock completion. Do not claim a capability works until demonstrated with the appropriate evidence.
+Follow [the current backlog](COMPLETION_PLAN_V3.md#7-priority-sequence-for-the-next-codex-sessions) and retain evidence for completed gates. Prioritize the combined career-site and JobNotifier workflow, complete form handling and the permitted live submission gate.

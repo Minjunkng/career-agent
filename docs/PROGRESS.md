@@ -4,15 +4,142 @@
 [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) supplies supporting
 requirements. See [the audit](AUDIT.md) for release gate evidence.
 
+## Consolidated scheduled workflow
+
+- Retired the original standalone sample-assessment endpoint and dashboard
+  panel. Removed generated cover-letter UI and model outputs. The shared
+  career bank, screening answers, owner-authored letters and historical
+  snapshots remain available.
+- P2.10/P2.11. JobNotifier validates the full feed before applying changes,
+  persists upstream listing IDs and first-seen evidence, and resumes bounded
+  employer lookups across polls. It can reuse current details from enrolled
+  employer sources. Conflicting locations and removed aggregator listings
+  enter holds while employer closure remains separate.
+- P3.8. Scheduled matching falls back to local verified evidence when paid
+  inference fails or reaches a limit. The assessment reports the actual
+  provider and reason. Paid attempts continue to settle through their own
+  usage reservations.
+- P5.10/A42/A43. Controlled tests used postings from the employer and
+  JobNotifier adapters with a synthetic portal. They exercised form
+  completion, exact upload, notification, the 24-hour review and confirmed
+  receipts. The send guard blocks known aliases after a confirmed, manual
+  or unresolved submission, including aliases recorded after a claim.
+- A live read verified 64 unique Canadian or Canada–US JobNotifier
+  listings with upstream IDs and employer descriptions for 12.
+  The final native suite passed 128 tests with one PostgreSQL backup case
+  skipped. Nine focused tests passed on PostgreSQL. The production web
+  build, synthetic mobile smoke, Ruff and whitespace checks passed. A fresh
+  Compose project compiled the PDF and returned one controlled receipt
+  after approval in the dashboard.
+- Rebuilt the local dry-run stack with the same PostgreSQL container.
+  Dashboard and API readiness returned HTTP 200. Discovery, analysis,
+  materials and review workers reported recent heartbeats. JobNotifier
+  remains available for owner enrollment. The separate real-time controlled
+  run remains pending for December 1 at 14:30 Toronto time.
+- P5.7/A34/A35 remain open. Select a permitted applicant-facing integration
+  with explicit scope and verify actual complete form preparation and a
+  real confirmed receipt. Real applications continue to use manual
+  handoff. Sources without a verified employer posting stay on hold.
+
+## Acceptance scope update — 2026-11-30
+
+Both plans now require one scheduled agent workflow for the approved career
+website bank and the full current JobNotifier Canada inventory. Eligible
+vacancies from either source use the same career evidence, form validation,
+review policy and duplicate checks.
+
+| Criterion | Current status | Remaining acceptance |
+| --- | --- | --- |
+| Persistent résumé and background bank | Integration verified | Retain the existing profile, verified evidence and approved answer workflow. |
+| Scheduled AI agent across the website bank | Partial | The discovery and matching workers run independently. Verify the scheduled skills together from discovery through complete application preparation on both source types. |
+| Current JobNotifier Canada inventory | Live read verified, application workflow partial | Verify unattended recurrence and first-inventory processing. Extend detail verification and test full required-field preparation for qualifying JobNotifier vacancies. |
+| Fill and submit real employer applications | Blocked on a permitted live adapter | The controlled portal has timed receipts. Greenhouse has a local question preview. Verify live form completion, authorized submission and a confirmed receipt. |
+| Duplicate prevention across sources | Partial | Known hosted IDs, URLs and requisitions have duplicate checks. Exercise the shared ledger at live preflight for uncertain outcomes, manual submissions, aliases and reopening. |
+
+Next implementation work is P2.10/P2.11 and P3.8, followed by the
+combined-source P5.10 and A39–A43 acceptance cases. This entry updates scope.
+It records no new runtime verification.
+
+## Scheduled Canadian discovery and local application forms
+
+- P1/P3. Reused the persistent career bank, verified evidence and answer
+  scopes. The independent analysis worker continues to use local matching
+  by default or the configured budgeted AI provider.
+- P2.3/P2.4/P2.8. Added a scheduled Canada and Canada–US JobNotifier source
+  and opt-in browser discovery for approved BambooHR careers pages.
+  Unverified aggregator leads remain visible and do not enter matching.
+- P2.6. Recognized ATS posting IDs join employer and aggregator links,
+  including Greenhouse links on the employer's own domain. The review
+  worker checks frozen URLs, requisitions and original versions before
+  creating another application.
+- P5.3/P5.4/P5.8. Qualifying Greenhouse packages can now include a local
+  preview from the employer's public question schema. The package reuses
+  verified contacts and answers, references the generated PDF and identifies
+  fields that need the owner's attention.
+- P5.7/P6. Controlled browser form filling, upload and timed submission
+  remain exercised through the local test portal. Live submission still
+  needs a permitted applicant-facing adapter and scoped standing policy.
+  Real applications use manual handoff.
+- Verification on main at `eddd660` plus the working-tree changes used
+  `python -m pytest -q` with Chrome and the offline compiler (125 passed,
+  one PostgreSQL backup case skipped). Five focused review tests passed
+  against a separate PostgreSQL database. The web production build, mobile
+  browser smoke, Ruff and Compose browser relay smoke passed.
+- The existing local Docker stack was updated in live dry run with its
+  database and source settings preserved. API readiness, dashboard access,
+  and the browser discovery and local matching heartbeats passed. The
+  JobNotifier source can be enrolled from the dashboard.
+- Next P5.7 task is to verify the automation surface of an explicitly
+  permitted applicant-facing portal, then connect it to the existing
+  submission intent and receipt workflow.
+
+## Career source failure diagnostics
+
+- P2.3/P2.8. The owner dashboard now reports specific career-page failures
+  for missing structured listings, blocked robots rules, redirects, invalid
+  HTML data and HTTP errors. Careers URLs can be opened from the source row.
+- Two reported BambooHR pages returned successful HTTP responses with no
+  supported postings or links in their HTML. The documented BambooHR jobs
+  API requires employer ATS access. The source remains a manual handoff.
+  [BambooHR jobs API](https://documentation.bamboohr.com/reference/get-job-summaries)
+- The native suite passed 119 tests with one PostgreSQL-only case skipped.
+  The production web build and synthetic browser smoke passed. The local
+  Compose API and dashboard returned HTTP 200 after deployment, and the
+  running discovery worker loaded the updated diagnostics.
+
+## Company website discovery and local application preparation
+
+- P2.2/P2.3. The dashboard can enroll an approved employer careers section
+  directly. The scheduled worker reads the entry page and rotates through
+  up to five direct job links inside the same hostname and path prefix.
+  It checks robots rules, preserves inventory during partial scans, backs
+  off on throttling and keeps first-pass jobs marked as initial inventory.
+- P3.1/P4.7. The live dry-run analysis worker now uses local evidence
+  matching when external inference is disabled. It assesses recognized
+  technical requirements using exact verified excerpts. Unknown mandatory
+  criteria hold. A qualifying assessment can generate the résumé and stage
+  a manual application package. Existing enabled paid matching remains
+  available.
+- The scanner uses structured JobPosting data from returned HTML.
+  Client-rendered listings and unauthorized application portals require
+  separate integration. A permitted live portal and scoped submission
+  authorization remain necessary for external automated application.
+- The native synthetic suite passed 118 tests. Five focused PostgreSQL
+  cases passed, including the controlled browser submission paths and
+  backup/restore. The production build, Ruff and mobile browser smoke
+  passed, including website registration and persistence across restart.
+- Rebuilt the existing local Compose services with the same database and
+  ports. Confirmed web HTTP 200, API readiness and an active local matching
+  heartbeat in live dry run. No sources were enrolled in that workspace
+  during verification.
+
 ## Plan revision for cover letters and ChatGPT Plus
 
 - Cover-letter generation is outside release acceptance. Optional letter
   fields stay blank by default. An employer-required letter needs owner
-  content or manual completion. Existing on-request drafts remain available.
-- The default production acceptance path now requires zero paid AI usage.
-  The current checkout discovers live jobs and queues them when external AI
-  is off. Local assessment of real jobs and automatic progression to
-  materials without external credentials are the next implementation task.
+  content or manual completion.
+- The revised default production acceptance path requires zero paid AI
+  usage. It prioritizes local assessment and materials preparation.
 - Optional AI assistance should prefer authorized ChatGPT plan usage for
   eligible accounts. Default to owner-triggered requests and one in flight,
   with local processing available when the allowance is unavailable.

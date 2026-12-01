@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from pypdf import PdfReader
 from sqlalchemy import select
 
-from career_agent.demo import FakeProvider
 from career_agent.discovery import Source, update_jobs
 from career_agent.documents import SpoolCompiler, configured_compiler, generate_once
 from career_agent.knowledge import Fact, Profile, profile_row, profiles, save_fact
@@ -97,7 +96,7 @@ def main():
         engine = database(url)
         job = seed(engine)
         token = "synthetic-template-smoke-owner-token"
-        with TestClient(create_app(FakeProvider(), Settings("live_dry_run", token))) as client:
+        with TestClient(create_app(Settings("live_dry_run", token))) as client:
             auth = {"Authorization": f"Bearer {token}"}
             root = f"/api/jobs/{job}"
 

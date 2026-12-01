@@ -411,7 +411,6 @@ def generate_once(engine, compiler: ResumeCompiler, threshold: int, *, fixture_o
             "verified_claims": claims[:count], "generated_at": stamp(datetime.now(UTC)),
             "layout": layout, "assessment_config": match.config_key,
             "style_sha256": sha256(profile.resume_style_source.encode()).hexdigest(),
-            "letter_evidence_order": match.data.get("letter_evidence_order", []),
         }
         status = "ready"
     except OSError:

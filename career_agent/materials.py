@@ -1,6 +1,5 @@
 import re
 from datetime import date
-from hashlib import sha256
 from typing import Annotated
 from unicodedata import normalize
 
@@ -17,7 +16,6 @@ class ScreeningQuestion(BaseModel):
 
 
 class PreviewRequest(BaseModel):
-    cover_letter: bool = False
     questions: list[ScreeningQuestion] = Field(default_factory=list, max_length=30)
 
 
@@ -98,30 +96,9 @@ def screening_subject(question):
     return set()
 
 
-def draft_letter(profile, job, claims):
-    opening = (
-        f"Dear {job['employer']} hiring team,\n\n"
-        f"I am applying for the {job['title']} position. The following experience "
-        "is relevant to the requirements listed in the posting:\n\n"
-    )
-    body = "\n\n".join(claim["text"] for claim in claims)
-    content = opening + body + f"\n\nThank you for your consideration.\n\n{profile.name}"
-    return {"text": content, "status": "draft", "claim_ids": [item["id"] for item in claims],
-            "sha256": sha256(content.encode()).hexdigest()}
-
-
-def preview_package(request, artifact, profile, job, bank, evidence, today):
-    letter = None
+def preview_package(request, artifact, job, bank, evidence, today):
     claims = artifact["verified_claims"]
-    if request.cover_letter:
-        ranks = {ref: index for index, ref in enumerate(artifact.get("letter_evidence_order", []))}
-        selected = sorted(claims, key=lambda claim: min(
-            (ranks.get(ref, len(ranks)) for ref in claim.get("evidence_ids", [])),
-            default=len(ranks),
-        ))[:3]
-        letter = draft_letter(profile, job, selected)
     return {
-        "cover_letter": letter,
         "answers": [preview_answer(field, job, bank, evidence, today, claims)
                     for field in request.questions],
         "resume_sha256": artifact["pdf_sha256"],

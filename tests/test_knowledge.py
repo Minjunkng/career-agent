@@ -12,7 +12,6 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from sqlalchemy import select
 
-from career_agent.demo import FakeProvider
 from career_agent.knowledge import import_batches, versions
 from career_agent.main import create_app
 from career_agent.privacy import prune_import_sources
@@ -32,7 +31,7 @@ def test_ai_import_only_saves_budgeted_source_candidates(database_target, monkey
     monkeypatch.setenv("CAREER_AGENT_AI_IMPORTS_ENABLED", "0" if scenario == "disabled" else "1")
     command.upgrade(Config("alembic.ini"), "head")
     client = TestClient(
-        create_app(FakeProvider(), Settings("live_dry_run", TOKEN)), headers=HEADERS,
+        create_app(Settings("live_dry_run", TOKEN)), headers=HEADERS,
     )
     calls = []
 
@@ -141,7 +140,7 @@ def test_retention_prunes_only_reviewed_old_import_originals(database_target, mo
     monkeypatch.setenv("DATABASE_URL", url)
     command.upgrade(Config("alembic.ini"), "head")
     engine = database(url)
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)))
+    client = TestClient(create_app(Settings("demo", TOKEN)))
     path = "/api/privacy/retention"
     old, = client.post("/api/imports/resume-text", headers=HEADERS, json={
         "text": "Synthetic reviewed evidence.",
@@ -183,7 +182,7 @@ def test_retention_prunes_only_reviewed_old_import_originals(database_target, mo
 def test_owner_career_bank_persists_and_requires_explicit_verification(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'bank.db').as_posix()}")
     settings = Settings("live_dry_run", TOKEN)
-    client = TestClient(create_app(FakeProvider(), settings), headers=HEADERS)
+    client = TestClient(create_app(settings), headers=HEADERS)
     assert client.get("/ready").status_code == 503
     command.upgrade(Config("alembic.ini"), "head")
     assert client.get("/ready").json() == {"status": "ready"}
@@ -203,7 +202,7 @@ def test_owner_career_bank_persists_and_requires_explicit_verification(tmp_path,
     path = f"/api/experience/{draft['id']}"
     reviewed = client.post(path + "/verify?revision=1").json()
     assert reviewed["state"] == "verified" and reviewed["revision"] == 2
-    restarted = TestClient(create_app(FakeProvider(), settings), headers=HEADERS)
+    restarted = TestClient(create_app(settings), headers=HEADERS)
     assert restarted.get("/api/experience").json() == [reviewed]
     saved_profile = restarted.get("/api/profile")
     assert saved_profile.headers["Cache-Control"] == "no-store"
@@ -228,7 +227,7 @@ def test_unsupported_live_submission_mode_fails_closed(monkeypatch):
 def test_pdf_import_extracts_text_only_as_drafts(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'resume.db').as_posix()}")
     command.upgrade(Config("alembic.ini"), "head")
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    client = TestClient(create_app(Settings("demo", TOKEN)), headers=HEADERS)
     writer = PdfWriter()
     page = writer.add_blank_page(500, 500)
     page[NameObject("/Resources")] = DictionaryObject({
@@ -263,7 +262,7 @@ def test_import_review_preserves_original_and_applies_decisions_atomically(tmp_p
     config = Config("alembic.ini")
     command.upgrade(config, "0007_application_attempts")
     apps = Settings("demo", TOKEN)
-    client = TestClient(create_app(FakeProvider(), apps), headers=HEADERS)
+    client = TestClient(create_app(apps), headers=HEADERS)
     old = client.post("/api/experience", json={
         "kind": "experience", "title": "Existing", "text": "Prior draft", "provenance": "Owner",
     }).json()
@@ -298,7 +297,7 @@ def test_import_review_preserves_original_and_applies_decisions_atomically(tmp_p
     changes[1]["revision"] = 2
     reviewed = client.post(path + "/review", json={"decisions": changes}).json()
     assert [row["state"] for row in reviewed] == ["verified", "retired"]
-    restarted = TestClient(create_app(FakeProvider(), apps), headers=HEADERS)
+    restarted = TestClient(create_app(apps), headers=HEADERS)
     assert restarted.get(path).json()["entries"][1]["record"]["state"] == "retired"
 
 
@@ -306,7 +305,7 @@ def test_grouped_resume_import_keeps_original_heading_and_flags_duplicate(tmp_pa
     url = f"sqlite:///{(tmp_path / 'grouped.db').as_posix()}"
     monkeypatch.setenv("DATABASE_URL", url)
     command.upgrade(Config("alembic.ini"), "head")
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    client = TestClient(create_app(Settings("demo", TOKEN)), headers=HEADERS)
     original = client.post("/api/experience", json={
         "kind": "experience", "title": "Inventory Analyst", "organization": "Example Labs",
         "text": "Created inventory reports.", "provenance": "Synthetic owner entry",
@@ -333,7 +332,7 @@ def test_structured_claims_keep_exact_sources_and_allow_batch_corrections(
 ):
     monkeypatch.setenv("DATABASE_URL", database_target)
     command.upgrade(Config("alembic.ini"), "head")
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    client = TestClient(create_app(Settings("demo", TOKEN)), headers=HEADERS)
     payload = {"extraction": "structured", "text": "\n".join([
         "Contact", "owner@example.invalid", "Experience",
         "Inventory Analyst | Example Labs | 2021-01-01 – 2024-01-31",
@@ -395,7 +394,7 @@ def test_structured_claims_keep_exact_sources_and_allow_batch_corrections(
 def test_latex_import_preserves_source_and_rejects_unsupported_body_commands(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'latex.db').as_posix()}")
     command.upgrade(Config("alembic.ini"), "head")
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    client = TestClient(create_app(Settings("demo", TOKEN)), headers=HEADERS)
     source = "\n".join([
         r"\documentclass{article}", r"\begin{document}", r"\section*{Skills}",
         r"\textbf{SQL} \& reporting", r"\end{document}",
@@ -415,7 +414,7 @@ def test_latex_import_preserves_source_and_rejects_unsupported_body_commands(tmp
 def test_portable_profile_restore_checks_explicit_revision(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'portable.db').as_posix()}")
     command.upgrade(Config("alembic.ini"), "head")
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    client = TestClient(create_app(Settings("demo", TOKEN)), headers=HEADERS)
     data = {"records": [], "profile_revision": 0, "profile": {
         "name": "Synthetic Owner", "phone": "+1 555 0100",
         "portfolio_url": "https://portfolio.example",
@@ -430,7 +429,7 @@ def test_portable_profile_restore_checks_explicit_revision(tmp_path, monkeypatch
 def test_pdf_preview_preserves_column_provenance_without_persisting(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'pdf-preview.db').as_posix()}")
     command.upgrade(Config("alembic.ini"), "head")
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    client = TestClient(create_app(Settings("demo", TOKEN)), headers=HEADERS)
     writer = PdfWriter()
     page = writer.add_blank_page(500, 500)
     page[NameObject("/Resources")] = DictionaryObject({
@@ -476,7 +475,7 @@ def test_pdf_preview_preserves_column_provenance_without_persisting(tmp_path, mo
 def test_structured_import_remaps_exported_evidence_links(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'roundtrip.db').as_posix()}")
     command.upgrade(Config("alembic.ini"), "head")
-    client = TestClient(create_app(FakeProvider(), Settings("demo", TOKEN)), headers=HEADERS)
+    client = TestClient(create_app(Settings("demo", TOKEN)), headers=HEADERS)
     linked = str(uuid4())
     claims = [
         {"kind": "bullet", "title": "Approved wording", "text": "Reviewed stock levels.",

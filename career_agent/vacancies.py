@@ -1,6 +1,7 @@
 """Stable vacancy identity and automatic-application freshness rules."""
 
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -10,10 +11,56 @@ def digest(value):
     return sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
-def vacancy_key(posting, job_id):
+def public_ats_posting(url):
+    """Recognize the provider's stable public posting ID from its hosted URLs."""
+    if not url:
+        return None
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != parts.hostname:
+        return None
+    host = parts.hostname
+    path = parts.path.rstrip("/")
+    board = r"([A-Za-z0-9][A-Za-z0-9_-]{0,79})"
+    uuid = r"([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+    if host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+        adapter, pattern = "greenhouse", rf"/{board}/(?:jobs/)?([0-9]{{1,20}})"
+    elif host in {"jobs.lever.co", "jobs.eu.lever.co", "jobs.ashbyhq.com"}:
+        adapter = {"jobs.lever.co": "lever", "jobs.eu.lever.co": "lever_eu",
+                   "jobs.ashbyhq.com": "ashby"}[host]
+        pattern = rf"/{board}/{uuid}(?:/(?:apply|application))?"
+    elif host in {"careers.smartrecruiters.com", "jobs.smartrecruiters.com"}:
+        adapter = "smartrecruiters"
+        pattern = rf"/{board}/([0-9]{{1,30}})(?:-[^/]+)?"
+    else:
+        return None
+    match = re.fullmatch(pattern, path)
+    if match:
+        return adapter, match[1], match[2].lower()
+    return None
+
+
+def ats_posting_target(posting, source=None):
+    target = public_ats_posting(posting.get("url"))
+    if not target and source and source.startswith("greenhouse:"):
+        board = source.removeprefix("greenhouse:")
+        ident = str((posting.get("raw") or {}).get("id", ""))
+        if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", board)
+                and re.fullmatch(r"[0-9]{1,20}", ident)):
+            target = "greenhouse", board, ident
+    return target
+
+
+def ats_posting_key(posting, source=None):
+    target = ats_posting_target(posting, source)
+    return digest(["ats-posting", target[0], target[1].lower(), target[2]]) if target else None
+
+
+def vacancy_key(posting, job_id, source=None):
     url = posting.get("url")
     if not url:
         return digest(["job", job_id])
+    if key := ats_posting_key(posting, source):
+        return key
     parts = urlsplit(url)
     query = sorted(
         (key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
@@ -35,9 +82,21 @@ def requisition_key(posting):
     return None
 
 
+def posting_detail_hold(posting):
+    if posting.get("source_listed") is False:
+        return "source_delisted_unconfirmed"
+    if posting.get("location_conflict"):
+        return "location_conflict"
+    if posting.get("listing_only"):
+        return "unverified_posting_details"
+    return None
+
+
 def application_readiness(posting, profile, now):
     if not posting.get("open"):
         return "closed"
+    if reason := posting_detail_hold(posting):
+        return reason
     published = posting.get("published_at")
     published_at = None
     if isinstance(published, str):

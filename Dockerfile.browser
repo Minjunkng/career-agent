@@ -9,6 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 COPY career_agent/ career_agent/
 COPY scripts/smoke_isolated_browser.py scripts/
-RUN mkdir /relay && chown 65532:65532 /relay && chmod 770 /relay
+RUN mkdir /relay /public-relay \
+    && chown 65532:65532 /relay /public-relay \
+    && chmod 770 /relay && chmod 2770 /public-relay
 USER 65532:65532
 CMD ["python", "-m", "scripts.smoke_isolated_browser"]

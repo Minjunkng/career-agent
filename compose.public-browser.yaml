@@ -1,0 +1,34 @@
+services:
+  public-browser:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    command: ["python", "-m", "career_agent.rendered_careers"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    mem_limit: 768m
+    pids_limit: 96
+    shm_size: 128m
+    tmpfs:
+      - /tmp:size=128m,mode=1777,nosuid,nodev
+    volumes:
+      - public-browser-relay:/public-relay
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; c=httpx.Client(transport=httpx.HTTPTransport(uds='/public-relay/render.sock'),timeout=2); c.get('http://browser/health').raise_for_status()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  worker:
+    environment:
+      CAREER_AGENT_RENDER_PUBLIC_PAGES: "1"
+    group_add: ["65532"]
+    volumes:
+      - public-browser-relay:/public-relay
+    depends_on:
+      public-browser:
+        condition: service_healthy
+volumes:
+  public-browser-relay:

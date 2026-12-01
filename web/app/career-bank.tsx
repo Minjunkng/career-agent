@@ -25,14 +25,20 @@ type Bank = { profile: Profile; revision: number; records: RecordView[] };
 type SourceConfig = { adapter: string; board: string; employer: string; interval: number;
   enabled: boolean; page_url?: string };
 type SourceView = { id: string; config: SourceConfig; next_poll: string; discovered_from?: string;
-  health: { count?: number; last_success?: string; error?: string; suggested_boards?: SourceConfig[] } };
+  health: { count?: number; details_verified?: number; last_success?: string; error?: string;
+    notifier_details_checked?: number; notifier_excluded?: number; notifier_held?: number;
+    suggested_boards?: SourceConfig[];
+    linked_scan?: { checked: number; available: number; blocked: number; failed: number } } };
 type JobView = { id: string; title: string; employer: string; location: string | null; url: string;
-  open: boolean; published_at?: string; first_seen?: string; application_readiness: string; source_count: number };
+  open: boolean; source_listed?: boolean; listing_only?: boolean; published_at?: string;
+  first_seen?: string; application_readiness: string; source_count: number };
 type AssessmentView = { status: string; error: string | null; job_version?: number;
   resume_style?: string; description?: string;
   resume: { id: string; status: string; error: string | null } | null;
   assessment: null | {
-  score: number | null; eligibility: string; preference_fit?: number | null; requirements: Array<{
+  score: number | null; eligibility: string; preference_fit?: number | null; model?: string;
+  fallback_reason?: string | null;
+  requirements: Array<{
     quote: string; priority: string; level: string; evidence_ids: string[]; rationale: string;
     evidence_quotes?: { evidence_id: string; text: string }[];
   }>;
@@ -55,7 +61,6 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [sources, setSources] = useState<SourceView[]>([]);
-  const [boardProvider, setBoardProvider] = useState("greenhouse");
   const [boardSuggestions, setBoardSuggestions] = useState<SourceConfig[]>([]);
   const [jobs, setJobs] = useState<JobView[]>([]);
   const [offset, setOffset] = useState(0);
@@ -117,11 +122,12 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
     void run(async () => {
       await request("sources", "PUT", { ...values, interval: Number(values.interval), enabled: true,
         page_polling_permitted: values.page_polling_permitted === "on",
-        auto_enroll_public_boards: values.auto_enroll_public_boards === "on" });
+        auto_enroll_public_boards: values.auto_enroll_public_boards === "on",
+        scan_linked_pages: values.scan_linked_pages === "on",
+        render_public_page: values.render_public_page === "on" });
       form.reset();
-      setBoardProvider("greenhouse");
       await loadDiscovery(0);
-    }, "Board registered. The worker will pick up the first scan.");
+    }, "Source registered. The worker will run the first scan.");
   }
 
   function enrollSources(event: FormEvent<HTMLFormElement>) {
@@ -287,7 +293,7 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
           <li><a href="#owner-profile" className="underline">{bank.profile.name ? "Edit profile" : "Add your profile"}</a></li>
           <li><a href="#career-import" className="underline">Import and verify evidence</a>
             {" · "}{bank.records.filter((item) => item.state === "verified").length} verified</li>
-          {canDiscover && <li><a href="#public-boards" className="underline">Configure sources</a>
+          {canDiscover && <li><a href="#career-sites" className="underline">Configure sources</a>
             {" · "}{sources.filter((source) => source.config.enabled).length} enabled</li>}
           <li><a href="#application-review" className="underline">Review settings and worker health</a></li>
           <li><a href="#ai-setup" className="underline">Check AI connection and budget</a></li>
@@ -450,27 +456,65 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
         </ul>
       </section>
       {canDiscover && <>
+        <form id="career-sites" onSubmit={saveSource} className={panel}>
+          <h2 className="mb-3 text-xl font-semibold">Monitor a company careers site</h2>
+          <input type="hidden" name="adapter" value="career_page" />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Employer"><input name="employer" className={field} required maxLength={200} /></Field>
+            <Field label="Careers section URL">
+              <input name="board" type="url" placeholder="https://example.com/careers"
+                className={field} maxLength={2000} required />
+            </Field>
+            <Field label="Poll interval in minutes"><input name="interval" type="number" className={field}
+              min={15} max={1440} defaultValue={60} required /></Field>
+          </div>
+          <div className="mt-3 space-y-2">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" name="scan_linked_pages" defaultChecked />
+              Follow links within this careers section
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" name="render_public_page" />
+              Render a public BambooHR page with the optional browser worker
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" name="auto_enroll_public_boards" />
+              Automatically enroll recognized public boards linked here
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" name="page_polling_permitted" required />
+              The employer permits the recurring reads selected above
+            </label>
+          </div>
+          <button className={button + " mt-3"} disabled={busy}>Start monitoring</button>
+        </form>
+        <form onSubmit={saveSource} className={panel}>
+          <h2 className="mb-3 text-xl font-semibold">Monitor Canadian listings from JobNotifier</h2>
+          <input type="hidden" name="adapter" value="job_notifier" />
+          <input type="hidden" name="board" value="canada" />
+          <input type="hidden" name="employer" value="JobNotifier" />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Poll interval in minutes"><input name="interval" type="number" className={field}
+              min={15} max={1440} defaultValue={60} required /></Field>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" name="page_polling_permitted" required />
+              JobNotifier permits recurring reads
+            </label>
+          </div>
+          <button className={button + " mt-3"} disabled={busy}>Add JobNotifier</button>
+        </form>
         <form id="public-boards" onSubmit={saveSource} className={panel}>
           <h2 className="mb-3 text-xl font-semibold">Add a public job board</h2>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Provider"><select name="adapter" className={field}
-              value={boardProvider} onChange={(event) => setBoardProvider(event.target.value)}>
+            <Field label="Provider"><select name="adapter" className={field} defaultValue="greenhouse">
               <option value="greenhouse">Greenhouse</option><option value="lever">Lever</option>
               <option value="lever_eu">Lever EU</option><option value="ashby">Ashby</option>
               <option value="smartrecruiters">SmartRecruiters</option>
-              <option value="career_page">Employer career page</option>
             </select></Field>
             <Field label="Public board identifier or URL"><input name="board" className={field} required /></Field>
             <Field label="Employer"><input name="employer" className={field} required /></Field>
             <Field label="Poll interval in minutes"><input name="interval" type="number" className={field}
               min={15} max={1440} defaultValue={60} required /></Field>
-            {boardProvider === "career_page" && <><label className="flex items-center gap-2">
-              <input type="checkbox" name="page_polling_permitted" required />
-              The employer permits recurring reads of this public HTTPS page
-            </label><label className="flex items-center gap-2">
-              <input type="checkbox" name="auto_enroll_public_boards" />
-              Automatically enroll recognized public job board links on this page
-            </label></>}
           </div>
           <button className={button + " mt-3"} disabled={busy}>Register board</button>
         </form>
@@ -516,15 +560,29 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
           </div>
           <ul className="divide-y divide-[#c8d5cc]">
             {sources.map(({ id, config, health, next_poll, discovered_from }) => <li key={id} className="py-3">
-              <p className="font-semibold break-all">{config.employer} · {config.page_url ?? config.board}</p>
+              <p className="font-semibold break-all">{config.employer} · {config.page_url ?
+                <a className="underline" href={config.page_url} target="_blank" rel="noopener noreferrer">
+                  {config.page_url}
+                </a> : config.board}</p>
               {discovered_from && <p className="text-sm break-all">Found on {discovered_from}</p>}
               <p className="text-sm">{health.error ?? (health.count === undefined ?
                 "Waiting for first scan" : health.count + " postings at last successful scan")}</p>
+              {health.details_verified !== undefined && <p className="text-sm">
+                Employer details verified for {health.details_verified} of {health.count}
+              </p>}
+              {health.notifier_held !== undefined && <p className="text-sm">
+                {health.notifier_held} held · {health.notifier_excluded} outside the Canadian inventory
+                {" · "}{health.notifier_details_checked} employer lookups this scan
+              </p>}
+              {health.linked_scan && <p className="text-sm">
+                Linked pages checked {health.linked_scan.checked} of {health.linked_scan.available}
+                {" · "}{health.linked_scan.blocked} restricted · {health.linked_scan.failed} unreadable
+              </p>}
               {config.enabled && <p className="text-sm">Next poll {new Date(next_poll).toLocaleString()}</p>}
               <button className="text-sm underline" type="button" disabled={busy} onClick={() => void run(async () => {
                 await request("sources", "PUT", { ...config, enabled: !config.enabled });
                 await loadDiscovery(offset);
-              })}>{config.enabled ? "Disable" : "Enable"} board</button>
+              })}>{config.enabled ? "Disable" : "Enable"} source</button>
               <ul className="mt-1">{health.suggested_boards?.filter((source) => !sources.some(
                 ({ id }) => id === source.adapter + ":" + source.board.toLowerCase(),
               )).map((source) => <li key={source.adapter + ":" + source.board}>
@@ -541,7 +599,10 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
           <ul className="divide-y divide-[#c8d5cc]">
             {jobs.map((job) => <li key={job.id} className="py-3">
               <a href={job.url} className="underline" target="_blank" rel="noopener noreferrer">{job.title}</a>
-              <p className="text-sm">{job.employer} · {job.location ?? "Location unavailable"} · {job.open ? "Open" : "Closed"}</p>
+              <p className="text-sm">{job.employer} · {job.location ?? "Location unavailable"} · {
+                job.open ? (job.source_listed === false || job.listing_only ?
+                  "Employer status unverified" : "Open") : "Closed"
+              }</p>
               {job.source_count > 1 && <p className="text-sm">Listed by {job.source_count} sources</p>}
               <p className="text-sm">Published {job.published_at && Number.isFinite(Date.parse(job.published_at)) ?
                 new Date(job.published_at).toLocaleDateString() : "date unknown"}
@@ -592,9 +653,14 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
                   <button type="submit" className="underline" disabled={busy}>Record feedback</button>
                 </form>}
                 {assessment.result.assessment && <>
+                  {assessment.result.assessment.model?.startsWith("local-evidence-") &&
+                    <p className="text-sm">Local evidence match</p>}
                   <p>Score {assessment.result.assessment.score ?? "unavailable"} · Eligibility {assessment.result.assessment.eligibility}</p>
                   {assessment.result.assessment.preference_fit != null &&
                     <p>Preference fit {assessment.result.assessment.preference_fit}%</p>}
+                  {assessment.result.assessment.fallback_reason && <p>
+                    Local matching used because {assessment.result.assessment.fallback_reason.toLowerCase()}.
+                  </p>}
                   <ul className="mt-2 space-y-2">
                     {assessment.result.assessment.requirements.map((requirement) =>
                       <li key={requirement.quote}>
@@ -644,15 +710,13 @@ export default function CareerBank({ canDiscover, canUseAIImports }: {
 }
 
 type MaterialResult = {
-  cover_letter: { text: string } | null;
   answers: { question: string; status: string; value?: string; reason?: string }[];
 };
 
 function MaterialPreview({ load }: {
-  load: (body: { cover_letter: boolean; questions: { question: string }[] }) => Promise<MaterialResult>;
+  load: (body: { questions: { question: string }[] }) => Promise<MaterialResult>;
 }) {
   const [questions, setQuestions] = useState("");
-  const [letter, setLetter] = useState(false);
   const [result, setResult] = useState<MaterialResult | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -663,7 +727,6 @@ function MaterialPreview({ load }: {
     setLoading(true);
     try {
       setResult(await load({
-        cover_letter: letter,
         questions: questions.split("\n").map((line) => line.trim()).filter(Boolean)
           .map((question) => ({ question })),
       }));
@@ -673,18 +736,15 @@ function MaterialPreview({ load }: {
       setLoading(false);
     }
   }}>
-    <h4 className="font-semibold">Cover letter and screening answers</h4>
-    <label className="block"><input type="checkbox" checked={letter}
-      onChange={(event) => setLetter(event.target.checked)} /> Include a draft cover letter</label>
+    <h4 className="font-semibold">Screening answers</h4>
     <label className="block">Screening questions, one per line
       <textarea rows={3} maxLength={15000} className="block w-full rounded border p-2"
         value={questions} onChange={(event) => setQuestions(event.target.value)} />
     </label>
-    <button className="underline" disabled={loading || (!letter && !questions.trim())}>
+    <button className="underline" disabled={loading || !questions.trim()}>
       Preview materials
     </button>
     {error && <p role="alert">{error}</p>}
-    {result?.cover_letter && <p className="whitespace-pre-wrap">{result.cover_letter.text}</p>}
     {result?.answers.map((answer, index) => <div key={index}>
       <p className="font-semibold">{answer.question}</p>
       <p>{answer.status === "held" ? answer.reason : answer.value}</p>

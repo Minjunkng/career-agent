@@ -1,4 +1,7 @@
+import json
 import os
+import subprocess
+import sys
 from datetime import UTC, datetime
 from threading import Thread
 from time import monotonic, sleep
@@ -10,8 +13,8 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from career_agent.demo import FakeProvider
-from career_agent.discovery import Source, update_jobs
+from career_agent import career_pages
+from career_agent.discovery import Source, poll_once, update_jobs
 from career_agent.documents import (
     SpoolCompiler,
     Tectonic,
@@ -22,8 +25,10 @@ from career_agent.documents import (
     render_resume,
 )
 from career_agent.knowledge import Fact, Profile, profile_row, profiles, save_fact
+from career_agent.local_matching import LocalMatchProvider
 from career_agent.main import create_app
 from career_agent.matching import assessments
+from career_agent.review import claim_one, stage_manual_once
 from career_agent.settings import Settings
 from career_agent.storage import database, jobs, transaction
 from scripts.tex_compiler import compile_request
@@ -107,7 +112,7 @@ def test_owner_can_retry_held_material_without_replacing_ready_history(tmp_path,
         held = conn.execute(select(artifacts)).mappings().one()
         assert held.status == "held"
     token = "synthetic-retry-token-32-characters"
-    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", token)))
+    client = TestClient(create_app(Settings("live_dry_run", token)))
     path = f"/api/jobs/{ident}/artifacts/{held.id}/retry"
     auth = {"Authorization": f"Bearer {token}"}
     assert client.post(path).status_code == 401
@@ -134,6 +139,89 @@ def test_owner_can_retry_held_material_without_replacing_ready_history(tmp_path,
     assert client.post(feedback, json=rating).status_code == 401
     assert client.post(feedback, json={**rating, "job_version": 1}, headers=auth).status_code == 409
     assert client.post(feedback, json=rating, headers=auth).json() == {"recorded": True}
+
+
+@pytest.mark.skipif(
+    not (os.getenv("CAREER_AGENT_TECTONIC_EXE") and os.getenv("CAREER_AGENT_TECTONIC_CACHE")),
+    reason="Requires the pinned Tectonic binary and prewarmed resource cache",
+)
+def test_employer_scan_prepares_local_application_package(database_target, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", database_target)
+    command.upgrade(Config("alembic.ini"), "head")
+    token = "synthetic-career-pipeline-owner-token"
+    client = TestClient(create_app(Settings("live_dry_run", token)),
+                        headers={"Authorization": f"Bearer {token}"})
+    employer = "https://example-company.example"
+    posting_url = employer + "/careers/analyst"
+    profile = client.put("/api/profile?revision=0", json={"name": "Synthetic Owner"})
+    assert profile.status_code == 200
+    engine = database(database_target)
+    fact = Fact(kind="experience", title="Analyst", text="Built synthetic SQL reports.",
+                provenance="Synthetic work log", organization="Synthetic Lab")
+    with transaction(engine) as conn:
+        save_fact(conn, fact, "verified", 1, "verified", insert=True)
+    assert client.put("/api/sources", json={
+        "adapter": "career_page", "board": employer + "/careers", "employer": "Example",
+        "scan_linked_pages": True, "page_polling_permitted": True,
+    }).status_code == 200
+
+    def response(host, address, target, *_args, **_options):
+        assert (host, address) == ("example-company.example", "8.8.8.8")
+        if target == "/robots.txt":
+            return "User-agent: *\nAllow: /careers"
+        if target == "/careers":
+            return '<a href="/careers/analyst">Analyst</a>'
+        assert target == "/careers/analyst"
+        return '<script type="application/ld+json">' + json.dumps({
+            "@type": "JobPosting", "title": "Analyst", "url": posting_url,
+            "description": "<h2>Required qualifications</h2><ul><li>SQL experience</li></ul>",
+        }) + "</script>"
+
+    monkeypatch.setattr(career_pages, "public_address", lambda _: "8.8.8.8")
+    monkeypatch.setattr(career_pages, "read_page_response", response)
+    assert poll_once(engine, None)
+    [job] = client.get("/api/jobs").json()
+    assessment_url = f"/api/jobs/{job['id']}/assessment"
+    worker_env = {
+        **os.environ, "CAREER_AGENT_MODE": "live_dry_run", "CAREER_AGENT_OWNER_TOKEN": token,
+        "OPENAI_API_KEY": "", "CAREER_AGENT_MATCH_MODEL": "", "CAREER_AGENT_AI_TASK_MODELS": "",
+        "CAREER_AGENT_CONTROLLED_ATS_ORIGIN": "", "CAREER_AGENT_CONTROLLED_BROWSER_SOCKET": "",
+    }
+    with subprocess.Popen(
+        [sys.executable, "-m", "career_agent.worker", "--role", "analysis"],
+        env=worker_env, stdout=subprocess.DEVNULL,
+    ) as worker:
+        deadline = monotonic() + 15
+        try:
+            while monotonic() < deadline and worker.poll() is None:
+                if client.get(assessment_url).json()["status"] == "assessed":
+                    break
+                sleep(0.1)
+            else:
+                pytest.fail("The local analysis worker did not assess the discovered job")
+        finally:
+            if worker.poll() is None:
+                worker.terminate()
+            worker.wait(timeout=10)
+    compiler = Tectonic(
+        os.environ["CAREER_AGENT_TECTONIC_EXE"], os.environ["CAREER_AGENT_TECTONIC_CACHE"],
+    )
+    assert generate_once(engine, compiler, 80)
+    assessment = client.get(assessment_url).json()
+    assert assessment["assessment"]["model"] == LocalMatchProvider.model
+    assert assessment["assessment"]["score"] == 100 and assessment["resume"]["status"] == "ready"
+    resume_url = f"/api/jobs/{job['id']}/artifacts/{assessment['resume']['id']}"
+    assert client.get(resume_url).content.startswith(b"%PDF-")
+    assert fact.text in client.get(resume_url + "?pdf=false").text
+    now = datetime.now(UTC)
+    assert stage_manual_once(engine, now)
+    assert not stage_manual_once(engine, now)
+    [application] = client.get("/api/applications").json()
+    detail = client.get("/api/applications/" + application["id"]).json()
+    assert detail["status"] == "manual" and detail["snapshot"]["job_url"] == posting_url
+    assert detail["snapshot"]["artifact_id"] == assessment["resume"]["id"]
+    assert not claim_one(engine, "live_dry_run", now)
+    assert client.get("/api/operations").json()["ai_budget"]["today"]["calls"] == 0
 
 
 @pytest.mark.skipif(
@@ -173,7 +261,7 @@ def test_local_tectonic_produces_private_versioned_pdf(tmp_path, monkeypatch):
     assert generate_once(engine, compiler, 80)
     assert not generate_once(engine, compiler, 80)
     token = "synthetic-test-token-at-least-32-characters"
-    client = TestClient(create_app(FakeProvider(), Settings("live_dry_run", token)))
+    client = TestClient(create_app(Settings("live_dry_run", token)))
     auth = {"Authorization": f"Bearer {token}"}
     resume = client.get(f"/api/jobs/{job_id}/assessment", headers=auth).json()["resume"]
     assert resume["status"] == "ready"
@@ -183,11 +271,8 @@ def test_local_tectonic_produces_private_versioned_pdf(tmp_path, monkeypatch):
     pdf = client.get(path, headers=auth)
     assert pdf.headers["content-type"] == "application/pdf" and pdf.content.startswith(b"%PDF-")
     package = client.post(path + "/materials", headers=auth, json={
-        "cover_letter": True,
         "questions": [{"question": "What tools have you used?"}, {"question": "Unknown"}],
     }).json()
-    assert package["cover_letter"]["status"] == "draft"
-    assert statement in package["cover_letter"]["text"]
     assert package["answers"][0]["value"] == "SQL."
     assert package["answers"][1]["status"] == "held"
     assert package["verified_claims"][0]["evidence_revisions"] == {"evidence": 1}

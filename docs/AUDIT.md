@@ -1,12 +1,84 @@
 # Production completion audit
 
+## Consolidated scheduled workflow
+
+Synthetic pagination exercised inventory completeness, a failed second page,
+persisted rotation over consecutive polls, conflicting geography and delisting
+without an employer closure claim. A live read observed 64 normalized Canadian
+or Canada–US vacancies, all with captured upstream IDs, and verified descriptions
+for 12 through supported providers. No applicant data was included in the read.
+
+Both production discovery parsers supplied test postings for controlled
+application preparation. The test assigned the loopback portal as the
+submission target and exercised an actual browser, PDF upload, review
+deadlines and one test receipt per run. Additional tests covered exhausted
+budget or provider failure and duplicate blocking at claim and preflight
+when an alias was recorded as submitted manually.
+
+The native suite passed 128 tests with one PostgreSQL backup test skipped.
+Nine focused PostgreSQL cases passed, including both controlled workflows.
+A fresh Compose instance ran the browser and offline compiler and produced one
+controlled receipt after dashboard approval.
+The source-to-portal fixtures verify orchestration. A34 and A35 still require
+separate evidence from a permitted employer portal.
+
+## Revised workflow acceptance
+
+A39–A43 in the completion plan add evidence requirements for complete
+Canadian intake, recurring discovery from both inputs, scheduled agent
+skills, canonical application identity and the combined-source application
+flow. Existing live read and controlled submission evidence remains
+applicable to the individual capabilities documented below. The combined
+workflow and authorized live submission have open acceptance gates.
+
+## Scheduled Canadian discovery and local application forms
+
+The public JobNotifier feed yielded 65 unique Canadian or Canada–US
+vacancies from a live read, with employer descriptions for 12. A public
+Greenhouse read returned 19 screening questions. Public browser rendering
+read five BambooHR job details without an account. No applicant data was
+sent on these reads. A separate synthetic Docker test exercised the
+networkless Chromium service and both Unix sockets.
+
+Local form staging exercised an approved technical answer and flagged
+sponsorship, consent and a required cover letter for manual completion.
+Posting identity checks include both hosted aliases and employer-hosted
+Greenhouse links. The live submission acceptance gate remains open.
+The final native regression passed 125 tests with one PostgreSQL backup
+case skipped. Five focused PostgreSQL tests passed, including controlled
+timed submissions. The running private Compose stack kept the existing
+database and reported an active discovery worker and a healthy networkless
+browser. The mobile dashboard verified registration and restart persistence
+in a synthetic workspace.
+
+## Career source failure diagnostics
+
+A read-only reproduction fetched two public BambooHR pages successfully.
+The current scanner found neither structured JobPosting data nor supported
+board links. Expected failures now reach the owner dashboard with their
+specific cause. A synthetic page that stopped exposing listings preserved
+the previous inventory and displayed the unsupported-content reason.
+BambooHR's documented jobs API is permissioned.
+[BambooHR jobs API](https://documentation.bamboohr.com/reference/get-job-summaries)
+
+## Company website discovery and local application preparation
+
+Synthetic employer HTML exercised same-section link rotation, robots denial,
+out-of-scope URLs, partial scans, and throttling. A discovered job passed
+through the actual no-key analysis worker, produced a real offline PDF and
+entered manual handoff with the original posting URL and zero paid calls.
+The local Compose deployment reported ready with no-key matching active.
+The native suite passed 118 cases, and the dedicated PostgreSQL run passed
+five, including controlled submissions and backup/restore. Live polling on
+a permitted independent employer site and real application automation
+remain open.
+
 ## Acceptance scope revision
 
 Cover-letter generation is optional. Core acceptance now requires automatic
 local assessment of real jobs and qualifying résumé and answer preparation
-with external AI disabled. The current live discovery worker still waits
-for a configured provider before assessing those jobs. The controlled demo
-uses a fixture provider. ChatGPT plan usage is an optional, planned
+with external AI disabled. The controlled demo uses a fixture provider.
+ChatGPT plan usage is an optional, planned
 integration. The existing separately billed API mode retains its own
 verification and limits.
 
@@ -329,7 +401,7 @@ passed 16 tests with Chrome and the prewarmed Tectonic cache enabled.
 | A04 | PARTIAL | Job, profile and matching configuration changes hold current review. Policy revisions prevent a stale send. Broader evidence and form edit cases remain. |
 | A05 | LIVE_READ_VERIFIED (historical) | Source counts and exact scope in [source support](SOURCE_SUPPORT.md). Live reads were not repeated this session. |
 | A06 | FIXTURE_VERIFIED | Discovery recurrence and lease recovery exercised in `tests/test_discovery.py`. |
-| A07 | PARTIAL | Approved recurring pages preserve board-only suggestions. Explicit opt-in enrolls recognized boards with a per-page cap and provenance. Live qualification of a generic source remains. |
+| A07 | PARTIAL | Approved employer sections follow bounded same-scope links across polls and preserve board suggestions. Fixtures verified scope, backoff and partial inventory. Live qualification of a generic source remains. |
 | A08 | FIXTURE_VERIFIED | Discovery groups equal vacancy keys. Application deduplication covers tracking URLs and employer requisitions, while distinct requisitions sharing a URL stay separate. |
 | A09 | PARTIAL | Dashboard readiness covers initial backfill, age, and unknown publication dates. Closed jobs stop material generation and preparation. Live preflight remains. |
 | A10 | PARTIAL | Coverage-aware retrieval passed all four labeled passages in the synthetic recall baseline. Broader recall evaluation remains. |
@@ -359,7 +431,7 @@ passed 16 tests with Chrome and the prewarmed Tectonic cache enabled.
 | A34 | BLOCKED | No permitted real applicant-side preparation target established. |
 | A35 | BLOCKED | No sanctioned live submission target and authorization. |
 | A36 | PARTIAL | A source-only no-cache Compose build passed onboarding and dashboard approval through one receipt in separate fresh demo projects. Acceptance by another operator and formal release approval remain open. |
-| A37 | OPEN | Live discovery queues real jobs with external AI off. Local matching and automatic downstream material generation with no provider still need implementation and acceptance. |
+| A37 | PARTIAL | Synthetic employer pages reached the no-key analysis worker, a real PDF and manual handoff. Acceptance against a permitted independent live source remains open. |
 | A38 | OPTIONAL — OPEN | The official ChatGPT plan-usage connection, account consent and allowance handling remain unimplemented. Verify eligibility and scoped usage before claiming support. |
 
 Historical live checks apply only to public discovery. No paid AI call or live
