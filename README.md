@@ -1,19 +1,20 @@
 # Career Agent
 
-Career Agent is a self-hosted recruitment assistant under development. It stores
-career evidence, polls approved employer careers sites and public boards, and
-matches discovered roles against verified records.
+Career Agent stores résumé evidence and screening answers in a private career
+bank. Its background worker checks approved career sites, supported public job
+boards, and Canadian listings from JobNotifier. It can assess recognized
+requirements against verified evidence and compile a tailored LaTeX résumé and
+PDF for review.
 
-External AI is off by default. The live dry-run worker matches recognized
-technical requirements locally. Qualifying assessments can trigger résumé
-compilation and an application package for manual completion. Optional AI
-assistance through the official ChatGPT plan-usage integration is planned. The current
-OpenAI API integration uses separate billing. [Completion plan](COMPLETION_PLAN_V3.md)
-· [ChatGPT Plus billing and limits](https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus)
+The live dry-run workflow prepares qualifying applications for manual handoff.
+Controlled demo portals exercise browser form filling, document upload, and
+submission review. Source-specific capabilities and live acceptance status are
+documented in [Source support](docs/SOURCE_SUPPORT.md) and the
+[completion plan](COMPLETION_PLAN_V3.md).
 
-Cover letters are optional. Leave optional letter fields blank and supply
-your own letter or complete the application manually when a portal requires
-one.
+External AI is off by default. The optional OpenAI API integration uses
+separate API billing. Sign in with ChatGPT plan usage is planned.
+Cover letters are optional. Supply your own when a portal requires one.
 
 ## Run the demo
 
